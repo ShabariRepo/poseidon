@@ -85,6 +85,28 @@ def compact_threshold(settings) -> int:
     return min(settings["compact_tokens"], max(8000, window - 2000))
 
 
+def _turn_cost(provider, usage) -> tuple[float, bool]:
+    if provider.get("type") == "codex":
+        return 0.0, False  # a ChatGPT subscription has no per-token charge
+    return compute_cost(provider["model"], usage)
+
+
+# OpenAI models that accept tools on /chat/completions only with reasoning off
+# (they answer 400 otherwise). Older models reject the parameter itself.
+_TOOLS_NEED_NO_REASONING = ("gpt-6-luna", "gpt-6-sol", "gpt-5.6-")
+
+
+def _chat_body(provider, messages, tools) -> dict:
+    body = {"model": provider["model"], "messages": messages}
+    if tools:
+        body["tools"] = tools
+        body["tool_choice"] = "auto"
+        if ("://api.openai.com/" in provider["base_url"]
+                and provider["model"].startswith(_TOOLS_NEED_NO_REASONING)):
+            body["reasoning_effort"] = "none"
+    return body
+
+
 async def _chat_completion(provider, messages, tools, retries=2):
     """Providers hiccup (rate limits, malformed tool-call generations on
     smaller models) — retry with backoff before failing the whole turn."""
@@ -94,10 +116,7 @@ async def _chat_completion(provider, messages, tools, retries=2):
     headers = {}
     if provider.get("api_key"):
         headers["Authorization"] = f"Bearer {provider['api_key']}"
-    body = {"model": provider["model"], "messages": messages}
-    if tools:
-        body["tools"] = tools
-        body["tool_choice"] = "auto"
+    body = _chat_body(provider, messages, tools)
     last = ""
     for attempt in range(retries + 1):
         async with httpx.AsyncClient(timeout=180) as client:
@@ -121,14 +140,11 @@ async def _chat_completion_stream(provider, messages, tools, on_delta):
     headers = {}
     if provider.get("api_key"):
         headers["Authorization"] = f"Bearer {provider['api_key']}"
-    body = {"model": provider["model"], "messages": messages, "stream": True,
+    body = {**_chat_body(provider, messages, tools), "stream": True,
             # OpenAI-compatible providers (Groq, OpenAI, …) omit token usage from
             # streamed responses unless we explicitly ask — without this the cost
             # meter never updates.
             "stream_options": {"include_usage": True}}
-    if tools:
-        body["tools"] = tools
-        body["tool_choice"] = "auto"
     msg = {"role": "assistant", "content": None}
     tc_by_idx: dict[int, dict] = {}
     usage = None
@@ -459,7 +475,7 @@ async def _agent_loop(ctx, provider, messages, max_iter, agent, allow_meta) -> s
                     await ctx.emit({"type": "assistant_message", "content": msg["content"], "agent": agent})
                 break
             raise
-        usd, priced = compute_cost(provider["model"], data.get("usage"))
+        usd, priced = _turn_cost(provider, data.get("usage"))
         ctx.store.add_usage(ctx.session_id, usd, priced, data.get("usage"))
         ctx.store.add_run_cost(ctx.run_id, usd)
         await ctx.emit({"type": "cost_update", **ctx.store.get_cost(ctx.session_id),
@@ -502,7 +518,7 @@ async def _agent_loop(ctx, provider, messages, max_iter, agent, allow_meta) -> s
                 last_content = msg["content"]
                 messages.append(msg)
                 await ctx.emit({"type": "assistant_message", "content": msg["content"], "agent": agent})
-            usd, priced = compute_cost(provider["model"], data.get("usage"))
+            usd, priced = _turn_cost(provider, data.get("usage"))
             ctx.store.add_usage(ctx.session_id, usd, priced, data.get("usage"))
             ctx.store.add_run_cost(ctx.run_id, usd)
         except Exception:
