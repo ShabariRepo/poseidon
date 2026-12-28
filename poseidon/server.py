@@ -61,15 +61,22 @@ def create_app(workdir: Path, allow_remote: bool = False) -> FastAPI:
 
     @app.middleware("http")
     async def access_guard(request: Request, call_next):
-        host = (request.headers.get("host") or "").split(":")[0]
-        if host in ALLOWED_HOSTS:
-            return await call_next(request)
         if allow_remote:
+            # Team mode: every request needs a member token. The Host header is
+            # client-supplied and proxies make every peer look local, so neither
+            # may stand in for one. Static assets are public package files that
+            # <script>/<link>/<img> tags load without a token. Use the raw ASGI
+            # path: request.url is built from the Host header.
+            if request.scope["path"].startswith("/static/"):
+                return await call_next(request)
             token = (request.headers.get("x-poseidon-token")
                      or request.query_params.get("token") or "")
             if store.valid_token(token):
                 return await call_next(request)
             return JSONResponse({"detail": "member token required"}, status_code=401)
+        host = (request.headers.get("host") or "").split(":")[0]
+        if host in ALLOWED_HOSTS:
+            return await call_next(request)
         return JSONResponse({"detail": "forbidden"}, status_code=403)
 
     @app.get("/")

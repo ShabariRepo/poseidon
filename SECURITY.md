@@ -6,7 +6,8 @@ wants to be or not.
 
 - **Network**: binds 127.0.0.1 by default; non-localhost Host headers are
   rejected (DNS-rebinding guard). Team mode (`--host 0.0.0.0`) requires a
-  per-member token on every request; invalid tokens get 401. Put TLS in
+  per-member token on every request, including from the host machine;
+  invalid tokens get 401. Only the static UI files are served without one. Put TLS in
   front (Caddy/Tailscale) for anything beyond a trusted LAN.
 - **Actions**: writes, commands, spreadsheet edits, emails and Slack posts
   are approval-gated. "Always allow" rules are narrow by construction

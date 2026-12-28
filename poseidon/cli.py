@@ -33,12 +33,17 @@ def main():
     app = create_app(workdir, allow_remote=allow_remote)
     url = f"http://127.0.0.1:{args.port}"
     print(f"\n  \U0001f531 Poseidon {__version__}", flush=True)
-    print(f"     chat:    {url}")
+    if not allow_remote:
+        print(f"     chat:    {url}")
     print(f"     workdir: {workdir}")
     if allow_remote:
         print("     team server mode — join links (share with each member):")
         for m in app.state.store.member_tokens():
             print(f"       {m['name']:14} http://<this-host>:{args.port}/?token={m['token']}")
+        # the owner's own browser needs a token too
+        owner = next((m for m in app.state.store.member_tokens() if m["id"] == "owner"), None)
+        if owner:
+            url = f"{url}/?token={owner['token']}"
     print(flush=True)
     if not args.no_browser:
         threading.Timer(0.8, webbrowser.open, args=(url,)).start()

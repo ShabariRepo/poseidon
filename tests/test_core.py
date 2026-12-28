@@ -142,3 +142,28 @@ def test_compact_threshold_respects_context_window(cfg):
     assert compact_threshold({"compact_tokens": 198000}) == 129072
     cfg({"provider": {"base_url": "x", "model": "m"}})  # no window -> 200k default
     assert compact_threshold({"compact_tokens": 198000}) == 198000
+
+
+# ── always-allow must not cover chained commands ───────────────────
+
+@pytest.mark.parametrize("command", [
+    "git status; rm -rf x", "git status && rm x", "git status & rm x", "git log | sh",
+    "git log > x", "git log $(rm x)", "git log `rm x`", "git log\nrm x",
+])
+def test_word_rule_does_not_cover_chained_commands(cfg, command):
+    cfg({"approvals": {"rules": [{"tool": "run_command", "pattern": "git *"}]}})
+    broker = ApprovalBroker()
+    assert broker._rule_allows("run_command", "git status --short")
+    assert not broker._rule_allows("run_command", command)
+
+
+@pytest.mark.parametrize("command", [
+    "git add . && git commit -m wip", "rm *.log; ls", "sudo rm *.log", "X=1 make", "bash run.sh",
+])
+def test_always_allow_on_risky_shapes_is_exact(cfg, command):
+    pattern = derive_pattern("run_command", command)
+    cfg({"approvals": {"rules": [{"tool": "run_command", "pattern": pattern}]}})
+    broker = ApprovalBroker()
+    assert broker._rule_allows("run_command", command)
+    assert not broker._rule_allows("run_command", command + " extra")
+    assert not broker._rule_allows("run_command", command.replace("*", "a b") + "x")
