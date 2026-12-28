@@ -1,3 +1,19 @@
+# Poseidon — session save (2026-12-28)
+
+Branch `fix/pre-tester-batch` (one PR), from the Poseidon change list (P1 to P5):
+- P1 security + current models (the Dec 25 patch, 57 tests then).
+- P2 ChatGPT sign-in HIDDEN, not fixed. The real fix moves to OpenAI's
+  token-sharing route for open-source apps (preview); needs a real ChatGPT
+  account to prove.
+- P3 install.ps1 on PowerShell 5.1, with a `windows-install` CI job.
+- P4 release.yml: macos-15-intel (macos-13 never got a runner), Linux build,
+  builds run on PRs that touch it, PyPI + release tag-only.
+- P5 Ollama checked before "Connected" (`connection_check.py`).
+
+Left: merge (needs his approval), try one message each on real OpenAI and Groq
+keys, then tag the next version (a tag publishes to PyPI at once and can't be
+replaced). Not started: P6 double-click installers, P8 signing.
+
 # Poseidon — session save (2026-07-22)
 
 Remote: github.com/ShabariRepo/poseidon (PUBLIC). Editable install runs via
