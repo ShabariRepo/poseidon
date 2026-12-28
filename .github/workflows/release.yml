@@ -14,6 +14,10 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # A pull request that touches the build runs every build, so a broken runner
+  # or spec shows up before a tag. Publishing and the release are tag-only.
+  pull_request:
+    paths: [".github/workflows/release.yml", "packaging/**"]
 
 permissions:
   contents: write
@@ -38,6 +42,7 @@ jobs:
   # Upgrade path: configure a Trusted Publisher on pypi.org for this repo +
   # workflow, then drop the password line and the secret entirely.
   publish-pypi:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build-dist
     runs-on: ubuntu-latest
     steps:
@@ -56,11 +61,18 @@ jobs:
         include:
           - os: macos-latest
             artifact: poseidon-macos-arm64
-          - os: macos-13
+          # macos-13 is retired: v0.15.1 and v0.15.2 waited 24h for one and
+          # were cancelled, which skipped the release job.
+          - os: macos-15-intel
             artifact: poseidon-macos-x86_64
           - os: windows-latest
             artifact: poseidon-windows-x86_64
+          - os: ubuntu-latest
+            artifact: poseidon-linux-x86_64
     runs-on: ${{ matrix.os }}
+    # Caps a hung build. (It does not cover time queued for a runner: a label
+    # nobody serves still waits a day, which is why the label above matters.)
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -84,6 +96,7 @@ jobs:
           path: dist/${{ matrix.artifact }}.tar.gz
 
   release:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [build-dist, build-binaries]
     runs-on: ubuntu-latest
     steps:
