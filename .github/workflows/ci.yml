@@ -19,3 +19,33 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: pip install -e . pytest
       - run: pytest -q
+
+  # The installer people paste into Windows PowerShell. `shell: powershell` is
+  # Windows PowerShell 5.1, the version Windows ships with (pwsh would be 7).
+  windows-install:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install the way users do (irm | iex), from this checkout
+        shell: powershell
+        env:
+          POSEIDON_NO_START: "1"
+          POSEIDON_PACKAGE: "."
+        run: |
+          $PSVersionTable.PSVersion
+          Get-Content -Raw scripts/install.ps1 | Invoke-Expression
+          & "$env:USERPROFILE\.poseidon-app\venv\Scripts\poseidon.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: run again over an existing install
+        shell: powershell
+        env:
+          POSEIDON_NO_START: "1"
+          POSEIDON_PACKAGE: "."
+        run: |
+          & .\scripts\install.ps1
+          & "$env:USERPROFILE\.poseidon-app\venv\Scripts\poseidon.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
