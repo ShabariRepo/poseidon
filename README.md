@@ -89,13 +89,10 @@ Any OpenAI-compatible endpoint:
 - **OpenAI**, **Groq**, or any custom endpoint.
 - **[Bonito](https://getbonito.com):** one key for every provider, with failover
   and team-level cost tracking.
-- **Your ChatGPT subscription** *(experimental)*. "Sign in with ChatGPT" in
-  Settings opens the normal ChatGPT sign-in in your browser (the same OAuth
-  flow `codex login` uses), no API key and no account settings needed. On a
-  remote/headless box use the device-code fallback instead, which is an
-  OpenAI beta that must be enabled first (ChatGPT → Settings → Security →
-  "Device code login"; workspace accounts: your admin turns it on). New and
-  lightly tested; if it misbehaves, any of the endpoints above work.
+- **Your ChatGPT subscription:** paused. The old sign-in borrowed the Codex CLI's
+  route, which OpenAI says other apps should not use. It returns once Poseidon
+  moves to OpenAI's sign-in for open-source apps. Until then, use any of the
+  options above.
 
 Each preset carries the model's real context window, so long sessions
 auto-summarize before the model's limit instead of erroring. The meter in

@@ -44,7 +44,7 @@ Pros: double-click, no Python, true consumer app. Cons: per-OS builds (CI handle
 **macOS**
 1. Have Python 3.10+ (`python3 --version`; if missing, `brew install python` or python.org).
 2. `curl -fsSL https://getbonito.com/poseidon/install.sh | sh`
-3. Poseidon opens in your browser. First run auto-opens Settings — pick a connection (ChatGPT sign-in, an API key, Bonito Gateway, or local Ollama).
+3. Poseidon opens in your browser. First run auto-opens Settings — pick a connection (an API key, Bonito Gateway, or local Ollama).
 
 **Linux**
 1. Python 3.10+ (`python3 --version`; `apt install python3 python3-venv` etc. if needed).

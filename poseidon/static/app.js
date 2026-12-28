@@ -1390,9 +1390,10 @@ async function refreshConnUI() {
   if ($("cfg-context-window")) { $("cfg-context-window").value = s.provider?.context_window || ""; }
   // status line
   const txt = active === "none" ? "Not connected yet — pick one below."
+    : active === "chatgpt" ? "ChatGPT sign-in is paused while it moves to OpenAI's new sign-in. Pick another connection below."
     : `Connected — using ${CONN_LABEL[active]}.`;
   const ac = document.getElementById("ac-text"); if (ac) ac.textContent = txt;
-  const dot = document.querySelector(".ac-dot"); if (dot) dot.style.background = active === "none" ? "#c33" : "#16a34a";
+  const dot = document.querySelector(".ac-dot"); if (dot) dot.style.background = active === "none" ? "#c33" : active === "chatgpt" ? "#d97706" : "#16a34a";
   // cards: active highlight + badges
   document.querySelectorAll(".conn-card").forEach(card => {
     const conn = card.dataset.conn;
