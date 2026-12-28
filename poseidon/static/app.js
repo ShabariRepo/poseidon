@@ -1416,6 +1416,7 @@ let _pendingKeyConn = null;
 async function chooseConn(conn) {
   document.getElementById("key-entry").hidden = true;
   document.getElementById("codex-actions").hidden = true;
+  document.getElementById("conn-msg").hidden = true;
   if (conn === "chatgpt") {
     if (state.codexLinked) { await fetch("/api/codex/use", {method:"POST",headers:{"Content-Type":"application/json"},body:"{}"}); await refreshConnUI(); refreshCodexStatus(); }
     else { const ca = document.getElementById("codex-actions"); ca.hidden = false; document.getElementById("codex-logout").hidden = true; ca.scrollIntoView({block:"center"}); }
@@ -1423,6 +1424,10 @@ async function chooseConn(conn) {
   }
   if (conn === "ollama") {
     const pr = _presetFor("ollama");
+    // Only call it connected once Ollama answers and has the model.
+    const chk = await fetch("/api/connection/check-ollama", {method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({base_url:pr.base_url,model:pr.model})}).then(r => r.json()).catch(() => ({ok:false,message:"Could not check Ollama."}));
+    if (!chk.ok) { const m = document.getElementById("conn-msg"); m.textContent = chk.message; m.hidden = false; return; }
     await fetch("/api/config",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({base_url:pr.base_url,model:pr.model,api_key:"ollama",context_window:pr.context_window})});
     await refreshConnUI(); return;
   }

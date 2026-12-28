@@ -131,6 +131,13 @@ def create_app(workdir: Path, allow_remote: bool = False) -> FastAPI:
             "codex_linked": _codex_linked(),
         }
 
+    @app.post("/api/connection/check-ollama")
+    async def check_ollama_connection(body: dict):
+        from .connection_check import check_ollama
+        pr = PRESETS["ollama"]
+        return await check_ollama((body.get("base_url") or pr["base_url"]).strip(),
+                                  (body.get("model") or pr["model"]).strip())
+
     @app.post("/api/config")
     async def set_provider(body: dict):
         base_url = (body.get("base_url") or "").strip()
