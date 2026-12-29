@@ -12,7 +12,30 @@ Branch `fix/pre-tester-batch` (one PR), from the Poseidon change list (P1 to P5)
 
 Left: merge (needs his approval), try one message each on real OpenAI and Groq
 keys, then tag the next version (a tag publishes to PyPI at once and can't be
-replaced). Not started: P6 double-click installers, P8 signing.
+replaced). P8 signing not started (needs his Apple Developer and Windows
+signing accounts).
+
+P6 double-click installers (same PR, later 12-28):
+- `poseidon/desktop.py`: the app's entry. Starts the server on a thread,
+  opens the browser, menu-bar (Mac) / tray (Windows) icon with Open, Open
+  folder, Quit. Folder is `~/Poseidon` (`POSEIDON_WORKDIR` overrides). A second
+  launch finds the running copy (any Poseidon answering on 4747-4756) and only
+  opens the browser; on the Mac the Dock reopen does the same and Dock Quit
+  stops the server. Errors go to a dialog, the log to `~/.poseidon/logs/app.log`.
+  `--self-test` for CI.
+- `packaging/poseidon-app.spec` (windowed PyInstaller build, `Poseidon.app`
+  on Mac), `packaging/make_dmg.sh`, `packaging/windows/poseidon.iss` (Inno
+  Setup, per-user, Start menu entry, uninstaller), `make_ico.py`,
+  `requirements-app.txt` (pystray, not a package dependency).
+- release.yml `build-installers`: arm64 + Intel .dmg, Windows Setup .exe;
+  self-test, .dmg contents check, silent install + Start menu check +
+  installed self-test + uninstall on Windows. Signing steps written and
+  skipped until the secrets exist. Workflow artifacts only, not on the
+  release, until signed.
+- Proven on this Mac (unsigned local build): self-test, open, second open
+  reuses the copy, menu-bar icon shows, Quit stops the server, .dmg mounts with
+  the app and the Applications link. Not yet opened on a clean Mac or a real
+  Windows machine.
 
 # Poseidon — session save (2026-07-22)
 

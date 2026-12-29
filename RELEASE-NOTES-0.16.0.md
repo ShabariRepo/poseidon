@@ -13,3 +13,4 @@
 - Choosing Local checks that Ollama is running and has the model before it says Connected.
 - The Windows installer works in the PowerShell that comes with Windows (5.1).
 - Release builds for Mac (Apple silicon and Intel), Windows and Linux are attached to the GitHub release. They are unsigned, so your system will warn before opening them.
+- Double-click installers (a Mac .dmg and a Windows Setup) are built for testing but not published yet. They come with a signed release.

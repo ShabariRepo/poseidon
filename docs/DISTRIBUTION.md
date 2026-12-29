@@ -1,17 +1,39 @@
 # Poseidon — distribution & install
 
-## Honest current state (2026-07-21)
+## Current state (2026-12-28)
 
-Everything is **scaffolded but not yet live**. Before Poseidon can be "download from the Bonito site" or "one-line install," two one-time actions are needed (both are yours — they need accounts/credentials I can't touch):
-
-| Piece | State | Blocker to go live |
+| Piece | State | Left to do |
 |---|---|---|
-| PyPI package (`poseidon-ai`) | **NOT published** | The advertised `pipx install poseidon-ai` and the curl one-liner both FAIL today. Configure PyPI **trusted publishing** for this repo, then push a `v*` tag → `release.yml` publishes it. |
-| Standalone binaries (Mac/Win/Linux) | Built by `release.yml` on tag, but **unsigned** | Mac needs an **Apple Developer ID** ($99/yr) + notarization; Windows needs code-signing. Unsigned = scary OS warnings, so not linkable on the Bonito site until signed. |
-| `release.yml` CI | Ready (wheel→PyPI + PyInstaller matrix, now incl. Linux) | Just needs a pushed tag + the two account setups above. |
-| Windows installer | **Added today** (`scripts/install.ps1`) | — |
+| PyPI package (`poseidon-ai`) | Published by `release.yml` on a `v*` tag | Nothing. A tag publishes at once and a version can never be replaced. |
+| One-line installers (`scripts/install.sh`, `scripts/install.ps1`) | Work; need Python 3.10+. `install.ps1` runs on PowerShell 5.1 and has a CI job | Nothing. |
+| Command-line binaries (Mac arm64 + Intel, Windows, Linux) | Built on a tag, attached to the GitHub release as `.tar.gz`, unsigned | Signing (P8). |
+| Double-click installers (Mac `.dmg`, Windows Setup `.exe`) | Built by the `build-installers` job, workflow artifacts only | Open them on a clean Mac and a clean Windows machine, then signing (P8), then attach to the release and link them. |
 
-So: **nothing installs cleanly for a stranger right now.** The rails exist; the two account setups + a tag flip it on.
+### The double-click app
+
+`poseidon/desktop.py` is the app. Opening it starts the server, opens the
+browser and puts a Poseidon icon in the Mac menu bar or the Windows tray
+(Open Poseidon, Open the Poseidon folder, Quit Poseidon). Quitting stops the
+server. The folder is `~/Poseidon`; set `POSEIDON_WORKDIR` to change it. A
+second launch finds the running copy and only opens the browser. Errors show
+a dialog, and the log is `~/.poseidon/logs/app.log`.
+
+Build it locally:
+
+```bash
+pip install . -r packaging/requirements-app.txt
+pyinstaller packaging/poseidon-app.spec          # dist/Poseidon.app or dist/Poseidon/Poseidon.exe
+dist/Poseidon.app/Contents/MacOS/Poseidon --self-test
+packaging/make_dmg.sh dist/Poseidon.app dist/Poseidon.dmg                     # Mac
+python packaging/make_ico.py && iscc packaging/windows/poseidon.iss           # Windows (Inno Setup 6)
+```
+
+Signing (P8): add these repository secrets and the signing steps in
+`build-installers` run on their own. Mac: `MACOS_CERT_P12` (base64 Developer
+ID Application .p12), `MACOS_CERT_PASSWORD`, `MACOS_SIGN_IDENTITY`,
+`APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`. Windows (Azure Trusted
+Signing): `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`,
+`AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_CERT_PROFILE`.
 
 ## Two ways to ship (pick based on audience)
 

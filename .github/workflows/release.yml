@@ -17,7 +17,8 @@ on:
   # A pull request that touches the build runs every build, so a broken runner
   # or spec shows up before a tag. Publishing and the release are tag-only.
   pull_request:
-    paths: [".github/workflows/release.yml", "packaging/**"]
+    paths: [".github/workflows/release.yml", "packaging/**", "poseidon/desktop.py"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -95,6 +96,142 @@ jobs:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}.tar.gz
 
+  # The double-click installers: Poseidon.app in a .dmg (Mac) and a normal
+  # Setup .exe with a Start menu entry (Windows). Uploaded as workflow
+  # artifacts only: do not attach them to a release or link them anywhere
+  # public until both signing steps below run (P8). Unsigned, Gatekeeper and
+  # SmartScreen warn the user away.
+  build-installers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            artifact: Poseidon-macos-arm64
+          - os: macos-15-intel
+            artifact: Poseidon-macos-x86_64
+          - os: windows-latest
+            artifact: Poseidon-Setup-windows-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      POSEIDON_HOME: ${{ github.workspace }}/.ci-home
+      POSEIDON_WORKDIR: ${{ github.workspace }}/.ci-work
+      # Signing turns on when these secrets exist (forks and PRs never have them).
+      MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install . -r packaging/requirements-app.txt
+      - run: pyinstaller packaging/poseidon-app.spec
+
+      # ---- Mac ----
+      - name: self-test the app
+        if: runner.os == 'macOS'
+        run: dist/Poseidon.app/Contents/MacOS/Poseidon --self-test
+      - name: "SIGNING (macOS): Developer ID signature"
+        if: runner.os == 'macOS' && env.MACOS_CERT_P12 != ''
+        env:
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }} # "Developer ID Application: <name> (<team id>)"
+        run: |
+          kc="$RUNNER_TEMP/sign.keychain-db"; pw="$(uuidgen)"
+          security create-keychain -p "$pw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$pw" "$kc"
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$pw" "$kc"
+          security list-keychains -d user -s "$kc"
+          codesign --force --deep --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" dist/Poseidon.app
+          codesign --verify --strict --verbose=2 dist/Poseidon.app
+      - name: make the .dmg
+        if: runner.os == 'macOS'
+        run: packaging/make_dmg.sh dist/Poseidon.app dist/${{ matrix.artifact }}.dmg
+      - name: "SIGNING (macOS): notarize and staple the .dmg"
+        if: runner.os == 'macOS' && env.MACOS_CERT_P12 != ''
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }} # app-specific password
+        run: |
+          xcrun notarytool submit dist/${{ matrix.artifact }}.dmg --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple dist/${{ matrix.artifact }}.dmg
+      - name: check the .dmg holds the app
+        if: runner.os == 'macOS'
+        run: |
+          hdiutil attach -nobrowse -readonly dist/${{ matrix.artifact }}.dmg
+          test -x /Volumes/Poseidon/Poseidon.app/Contents/MacOS/Poseidon
+          test -L /Volumes/Poseidon/Applications
+          hdiutil detach /Volumes/Poseidon
+
+      # ---- Windows ----
+      - name: self-test the app
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $p = Start-Process dist\Poseidon\Poseidon.exe -ArgumentList "--self-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "self-test exit $($p.ExitCode)" }
+      - name: "SIGNING (Windows): sign Poseidon.exe"
+        if: runner.os == 'Windows' && env.AZURE_TENANT_ID != ''
+        uses: azure/trusted-signing-action@v0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_CERT_PROFILE }}
+          files-folder: dist\Poseidon
+          files-folder-filter: exe
+      - name: build the installer
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          python packaging\make_ico.py
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE) { throw "innosetup install failed" } }
+          $version = python -c "import poseidon; print(poseidon.__version__)"
+          & $iscc "/DAppVersion=$version" "/DSourceDir=$PWD\dist\Poseidon" "/DOutputName=${{ matrix.artifact }}" packaging\windows\poseidon.iss
+          if ($LASTEXITCODE) { throw "iscc failed" }
+      - name: "SIGNING (Windows): sign the installer"
+        if: runner.os == 'Windows' && env.AZURE_TENANT_ID != ''
+        uses: azure/trusted-signing-action@v0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_CERT_PROFILE }}
+          files-folder: dist
+          files-folder-filter: exe
+      - name: install, run and uninstall the way a user would
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $setup = Start-Process dist\${{ matrix.artifact }}.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "setup exit $($setup.ExitCode)" }
+          $dir = "$env:LOCALAPPDATA\Programs\Poseidon"
+          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Poseidon.lnk")) { throw "no Start menu entry" }
+          $p = Start-Process "$dir\Poseidon.exe" -ArgumentList "--self-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installed self-test exit $($p.ExitCode)" }
+          $u = Start-Process "$dir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -Wait -PassThru
+          Start-Sleep 3
+          if (Test-Path "$dir\Poseidon.exe") { throw "uninstall left Poseidon.exe behind" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist/${{ matrix.artifact }}.dmg
+            dist/${{ matrix.artifact }}.exe
+          if-no-files-found: error
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build-dist, build-binaries]
@@ -109,3 +246,5 @@ jobs:
             artifacts/dist/*
             artifacts/poseidon-*/*.tar.gz
           generate_release_notes: true
+          # The installers from build-installers join this list once they are
+          # signed (P8). Until then they are workflow artifacts only.
