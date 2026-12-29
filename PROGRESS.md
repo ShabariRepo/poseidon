@@ -2,16 +2,22 @@
 
 Branch `fix/pre-tester-batch` (one PR), from the Poseidon change list (P1 to P5):
 - P1 security + current models (the Dec 25 patch, 57 tests then).
-- P2 ChatGPT sign-in HIDDEN, not fixed. The real fix moves to OpenAI's
-  token-sharing route for open-source apps (preview); needs a real ChatGPT
-  account to prove.
+- P2 ChatGPT sign-in moved to OpenAI's route for open-source apps
+  (`poseidon/codex.py`, `tests/test_codex_siwc.py`, docs/CODEX-OAUTH-PLAN.md):
+  dynamic registration, verified RS256 ID token, plan scope check, refresh,
+  model list from /v1/models, /v1/responses only done on response.completed,
+  usage-limit messages, sign-out revokes. Import Codex CLI and device code
+  removed. Card still HIDDEN unless `POSEIDON_CHATGPT=1`: unproven with a real
+  account. Live check: OpenAI's authorize endpoint accepted Poseidon's
+  first-sign-in request (302 to log-in; a bogus client gets 400).
 - P3 install.ps1 on PowerShell 5.1, with a `windows-install` CI job.
 - P4 release.yml: macos-15-intel (macos-13 never got a runner), Linux build,
   builds run on PRs that touch it, PyPI + release tag-only.
 - P5 Ollama checked before "Connected" (`connection_check.py`).
 
 Left: merge (needs his approval), try one message each on real OpenAI and Groq
-keys, then tag the next version (a tag publishes to PyPI at once and can't be
+keys, a real ChatGPT sign-in with `POSEIDON_CHATGPT=1` (then unhide the card),
+then tag the next version (a tag publishes to PyPI at once and can't be
 replaced). P8 signing not started (needs his Apple Developer and Windows
 signing accounts).
 

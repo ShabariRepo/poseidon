@@ -9,7 +9,7 @@
 - Current prices in the cost meter, Claude 5 included.
 
 **Setup**
-- ChatGPT sign-in is paused while it moves to OpenAI's sign-in for open-source apps. Use an API key, Bonito Gateway or local Ollama for now.
+- ChatGPT sign-in now uses OpenAI's sign-in for open-source apps, and lists your account's own models. It is a preview and stays hidden unless you start Poseidon with `POSEIDON_CHATGPT=1`. If you signed in before, sign in again: old sign-ins no longer work, and "Import Codex CLI" is gone. Otherwise use an API key, Bonito Gateway or local Ollama.
 - Choosing Local checks that Ollama is running and has the model before it says Connected.
 - The Windows installer works in the PowerShell that comes with Windows (5.1).
 - Release builds for Mac (Apple silicon and Intel), Windows and Linux are attached to the GitHub release. They are unsigned, so your system will warn before opening them.

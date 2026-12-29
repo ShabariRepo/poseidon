@@ -1,96 +1,80 @@
-# Codex OAuth (ChatGPT-subscription login) for Poseidon
+# ChatGPT plan sign-in
 
-*Reverse-engineered from a working Hermes install (`~/.hermes/hermes-agent`,
-`hermes_cli/auth.py` + `agent/codex_responses_adapter.py`) on 2026-07-13.*
+Poseidon's "ChatGPT plan" connection follows OpenAI's route for open-source
+and local apps:
+https://developers.openai.com/siwc/token-sharing-open-source (a preview).
+Code: `poseidon/codex.py`. Tests: `tests/test_codex_siwc.py`.
 
-## Why this is a whole subsystem, not a preset
+Until 0.16 this file described a sign-in that borrowed the Codex CLI's client
+id and called `chatgpt.com/backend-api`. OpenAI says other apps must not do
+that, and `gpt-5.5` was retired for it, so that code is gone.
 
-The ChatGPT-subscription token does NOT work against `api.openai.com/v1/chat/completions`
-(Poseidon's normal bearer-key path). It only works against
-`https://chatgpt.com/backend-api/codex` using OpenAI's **Responses API** shape,
-with special headers. So Codex support = OAuth flow + token store/refresh + a
-**second request pipeline** (chat-completions ⇄ Responses translation + SSE parse).
+## Status
 
-## 1) OAuth device-code login (OpenAI's own flow — NOT RFC 8628)
+- Built and unit-tested with mocked OpenAI responses. Not yet tried with a
+  real ChatGPT account.
+- The card is hidden unless Poseidon starts with `POSEIDON_CHATGPT=1`.
+  Unhide it (index.html `hidden` plus `chatgpt_preview` in `/api/state`) once
+  a real sign-in and one reply have worked.
 
-Constants (public Codex CLI client):
-- `CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"`
-- `ISSUER   = "https://auth.openai.com"`
-- `TOKEN_URL = "https://auth.openai.com/oauth/token"` (used for refresh)
+## How it works
 
-Flow (`_codex_device_code_login` in Hermes auth.py ~L6910):
-1. **Request user code:** `POST {ISSUER}/api/accounts/deviceauth/usercode`
-   → `{ user_code, device_auth_id, interval }`
-2. **Show user:** visit `{ISSUER}/codex/device`, enter `user_code`.
-3. **Poll:** every `interval` s (min 3),
-   `POST {ISSUER}/api/accounts/deviceauth/token`
-   body `{ device_auth_id, user_code }`
-   → pending until authorized, then `{ access_token, refresh_token, id_token }`.
-4. **account_id:** decode the `id_token` JWT (base64url payload, no verify needed)
-   → claim carrying the ChatGPT account id (seen as a UUID in
-   `~/.hermes/auth.json` → `providers.openai-codex.tokens.account_id`;
-   Hermes `_decode_jwt_claims` ~L1681, look under `https://api.openai.com/auth`
-   → `chatgpt_account_id`).
+1. **Host id.** `~/.poseidon/chatgpt_host_id` holds a `urn:uuid:` made once
+   per machine and sent as `ext_agent_host_id`. It is not a secret and is kept
+   apart from the credentials, so copying credentials to a VM never copies it.
+2. **Authorize.** The browser opens
+   `https://auth.openai.com/api/accounts/authorize` with
+   `client_id=dynamic_agent_client` and `agent_name_hint=Poseidon` on the first
+   sign-in, or the saved issued client id plus `id_token_hint`/`login_hint`
+   after that. Scopes `openid profile email offline_access resource.invoke
+   chatgpt.tokens.use.direct`, `resource=https://api.openai.com/v1`, PKCE S256,
+   fresh state and nonce each time. Callback
+   `http://127.0.0.1:<port>/auth/callback` (1455 if free, any port otherwise).
+3. **Callback.** State checked first (a stray request does not end the
+   attempt), `iss` if present, `access_denied`, the issued client id (required
+   on registration, must match on reauthorization).
+4. **Code exchange.** Form POST to `/api/accounts/oauth/token` with the issued
+   client id, verifier, the same redirect URI and resource.
+5. **ID token.** RS256 signature against OpenAI's JWKS (checked in pure
+   Python, no new dependency; OpenAI's discovery document lists RS256 only),
+   issuer, audience = issued client id, expiry, nonce, `sub`. A reauthorization
+   must come back as the saved account.
+6. **Plan permission.** Without `chatgpt.tokens.use.direct` in the granted
+   scopes the sign-in is kept but the plan is off, and Poseidon says to allow
+   it or use an API key.
+7. **Storage.** `~/.poseidon/chatgpt_auth.json`, written atomically, 0600:
+   email, subject, issued client id, host id, tokens, scopes, expiry.
+8. **Refresh.** Form POST `grant_type=refresh_token` with the issued client id
+   and resource, no scope, one at a time. A dead refresh token clears the
+   tokens (the client id and account stay for the next sign-in); a network
+   error keeps everything.
+9. **Models.** `GET https://api.openai.com/v1/models` with the user's token,
+   `models[]` with `visibility: "list"`, in server order. Settings shows them
+   after sign-in; nothing is hard-coded.
+10. **Replies.** `POST https://api.openai.com/v1/responses`, `store: false`,
+    `stream: true`, system text as `instructions`, tools inside one
+    `namespace` (this route takes function tools only that way), none of the
+    fields the route rejects (`temperature`, `max_output_tokens`, `user`,
+    ...). Only `response.completed` counts as a reply; a stream that stops
+    early, `response.incomplete`, `response.failed` and `error` are errors.
+    The `subscription_sharing_*` codes have their own messages; the usage
+    limit points to ChatGPT Settings > Usage.
+11. **Sign out.** Revokes the refresh token at
+    `/api/accounts/oauth/revoke` (retried), then clears tokens. If OpenAI does
+    not confirm, Settings says so and points to ChatGPT Settings.
 
-**Refresh:** `POST {TOKEN_URL}` form/json
-`{ grant_type: "refresh_token", refresh_token, client_id: CLIENT_ID }`
-→ new `{ access_token, refresh_token?, id_token? }`. Refresh when access_token
-is within skew of expiry (`_codex_access_token_is_expiring`) — decode the JWT
-`exp`. Tokens DO expire and can hit `relogin_required` (seen in the wild).
+Old sign-ins (`~/.poseidon/codex_auth.json`) are not migrated: those tokens
+belong to the Codex client. Poseidon asks the user to sign in again and
+deletes the old file on the next sign-in or sign-out. "Import Codex CLI" and
+the device-code option are gone; OpenAI's self-hosted guide says to sign in
+locally and copy the credential file instead.
 
-**Bonus — import existing Codex CLI login:** if `~/.codex/auth.json` exists,
-read its tokens (`_import_codex_cli_tokens` ~L3479) so a user who already ran
-`codex login` skips the device flow.
+## Proving it with a real account
 
-## 2) The Codex Responses request pipeline
-
-- **Endpoint:** `POST https://chatgpt.com/backend-api/codex/responses`
-- **Headers:**
-  - `Authorization: Bearer <access_token>`
-  - `chatgpt-account-id: <account_id>`
-  - `OpenAI-Beta: responses=experimental` (verify exact value against adapter)
-  - `originator: codex_cli_rs` (verify), `session_id: <uuid>`, `Content-Type: application/json`
-- **Body (Responses API, not chat/completions):**
-  - `model` (e.g. `gpt-5.5`, `gpt-5.1-codex`)
-  - `instructions` (system prompt, hoisted out of messages)
-  - `input`: array of Responses items — see `_chat_messages_to_responses_input`
-    (adapter L279). Mapping:
-    - user text → `{type:"message", role:"user", content:[{type:"input_text", text}]}`
-    - assistant text → `{... role:"assistant", content:[{type:"output_text", text}]}`
-    - image → `{type:"input_image", image_url}`
-    - tool call → `{type:"function_call", call_id, name, arguments}`
-    - tool result → `{type:"function_call_output", call_id, output}`
-  - `tools`: Responses tool shape (`_responses_tools` L237) — `{type:"function", name, description, parameters}` (flattened, not nested under `function`)
-  - `stream: true`
-- **Response SSE (Responses event stream):** events like
-  `response.output_text.delta` (content), `response.function_call_arguments.delta`
-  /`.done` (tool calls), `response.completed` (final + usage). Parse these →
-  Poseidon's `{content, tool_calls, usage}` shape. (Hermes adapter handles far
-  more: reasoning-item replay, encrypted content, xAI issuer quirks — Poseidon
-  can SKIP those for a v1.)
-
-## 3) Poseidon wiring
-
-- **config.py:** new provider preset `codex` with `type: "codex"` (no api_key;
-  auth via stored tokens). Store tokens in `~/.poseidon/codex_auth.json`.
-- **poseidon/codex.py:** `device_login()` (start + poll), `load_tokens()`,
-  `refresh_if_needed()`, `import_codex_cli()`, `responses_request()` +
-  `_to_responses_input()` + `_parse_responses_sse()`.
-- **orchestrator.py:** in `_chat_completion` / `_chat_completion_stream`, if
-  `provider["type"] == "codex"`, route to `codex.responses_request(...)` instead
-  of the bearer/chat-completions path. Return the same
-  `{choices:[{message}], usage}` shape so the loop is unchanged.
-- **server.py:** `POST /api/codex/login/start` → returns `{user_code, verify_url}`;
-  `GET /api/codex/login/poll` → `{status}`; `POST /api/codex/login/import` (CLI).
-- **UI:** in Settings, a "Sign in with ChatGPT" button → shows the code + URL,
-  polls, flips provider to codex on success.
-
-## Status / risks
-- v1 = text + tool calls (skip images/reasoning-replay). Enough to prove
-  ChatGPT-sub login works end-to-end.
-- **Needs a LIVE device login to test** — cannot be validated offline.
-- ToS gray area + fragile (OpenAI can change the flow; Hermes token already saw
-  `relogin_required`). Ship as opt-in, documented.
-- Hermes reference (this machine): `~/.hermes/hermes-agent/hermes_cli/auth.py`
-  (device flow L6910, refresh L3330, import L3479, jwt L1681),
-  `agent/codex_responses_adapter.py` (translation, 1221 lines).
+1. `POSEIDON_CHATGPT=1 poseidon ~/some-folder`
+2. Settings > ChatGPT plan (preview) > Continue with ChatGPT. Approve the app
+   in the browser tab.
+3. Back in Settings, pick a model from the list and click Use it.
+4. Send one message and check a reply arrives and the cost meter shows $0.
+5. Optional: Sign out, then sign in again (should skip consent and keep the
+   same app registration).
