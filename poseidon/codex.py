@@ -1,164 +1,221 @@
-"""ChatGPT-subscription (Codex OAuth) provider for Poseidon.
+"""Sign in with ChatGPT and use the plan as a model provider.
 
-Lets a user sign in with their ChatGPT Plus/Pro account (browser device code,
-no API key) and use it as a model provider. The subscription token only works
-against https://chatgpt.com/backend-api/codex using OpenAI's Responses API, so
-this module is a second request pipeline alongside the OpenAI-compatible one.
+Follows OpenAI's route for open-source and local apps ("ChatGPT plan usage",
+https://developers.openai.com/siwc/token-sharing-open-source, a preview):
+dynamic client registration on first sign-in, PKCE + state + nonce, a
+127.0.0.1 loopback callback, a verified ID token, and inference on the public
+Responses API (store false, stream true). The module name stays `codex` and
+the provider type stays "codex" so saved configs keep loading.
 
-Reverse-engineered from a working Hermes install — see docs/CODEX-OAUTH-PLAN.md.
-Auth is OpenAI's own device flow (NOT RFC 8628). v1 handles text + tool calls;
-images/reasoning-replay are intentionally out of scope. Needs a live login to
-validate end-to-end.
+Files in ~/.poseidon:
+  chatgpt_auth.json  the account: issued client id, identity, tokens (0600)
+  chatgpt_host_id    this machine's ext_agent_host_id; never copied with the
+                     credentials, so a VM keeps its own (self-hosted VM guide)
+  codex_auth.json    a sign-in from before 0.16 (Codex CLI route); only read
+                     to tell the user to sign in again
 """
 import asyncio
 import base64
+import hashlib
+import hmac
 import json
+import os
+import secrets
 import time
 import uuid
-from pathlib import Path
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 
 from .config import CONFIG_DIR
 
-CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 ISSUER = "https://auth.openai.com"
-TOKEN_URL = f"{ISSUER}/oauth/token"
-USERCODE_URL = f"{ISSUER}/api/accounts/deviceauth/usercode"
-DEVICE_TOKEN_URL = f"{ISSUER}/api/accounts/deviceauth/token"
-VERIFY_URL = f"{ISSUER}/codex/device"
-BACKEND = "https://chatgpt.com/backend-api/codex"
-RESPONSES_URL = f"{BACKEND}/responses"
+AUTHORIZE_URL = f"{ISSUER}/api/accounts/authorize"
+TOKEN_URL = f"{ISSUER}/api/accounts/oauth/token"
+REVOKE_URL = f"{ISSUER}/api/accounts/oauth/revoke"
+JWKS_URL = f"{ISSUER}/.well-known/jwks.json"
+API = "https://api.openai.com/v1"
+RESOURCE = API
+REGISTRATION_CLIENT = "dynamic_agent_client"  # first sign-in only, never saved
+AGENT_NAME = "Poseidon"
+PLAN_SCOPE = "chatgpt.tokens.use.direct"
+SCOPES = f"openid profile email offline_access resource.invoke {PLAN_SCOPE}"
+CALLBACK_PATH = "/auth/callback"
+PREFERRED_PORT = 1455  # only the port may change between sign-ins
+SIGNIN_TIMEOUT = 600
+EXPIRY_SKEW = 120  # refresh this many seconds before the access token expires
+CLOCK_LEEWAY = 60
+NAMESPACE = "poseidon"  # this route takes function tools only inside a namespace
 
-AUTH_PATH = CONFIG_DIR / "codex_auth.json"
-CODEX_CLI_AUTH = Path.home() / ".codex" / "auth.json"
-EXPIRY_SKEW = 120  # refresh this many seconds before expiry
+AUTH_PATH = CONFIG_DIR / "chatgpt_auth.json"
+HOST_ID_PATH = CONFIG_DIR / "chatgpt_host_id"
+LEGACY_AUTH_PATH = CONFIG_DIR / "codex_auth.json"
+
+_transport: httpx.AsyncBaseTransport | None = None  # tests swap in a MockTransport
+_jwks_cache: dict = {"keys": {}, "at": 0.0}
+_refresh_lock = asyncio.Lock()
 
 
-# ---------- jwt (read-only claim decode, no verification) ----------
-def _jwt_claims(token: str) -> dict:
+class ChatGPTError(RuntimeError):
+    """A failure the user can act on; the message is shown as is."""
+
+
+class SignInRequired(ChatGPTError):
+    pass
+
+
+def _client(timeout=30) -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=timeout, transport=_transport)
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _b64url_decode(s: str) -> bytes:
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+# ---------- files ----------
+def _write_private(path, text: str) -> None:
+    """Atomic write, owner-only."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def host_id() -> str:
+    """This host's ext_agent_host_id, created once before the first sign-in."""
     try:
-        payload = token.split(".")[1]
-        payload += "=" * (-len(payload) % 4)
-        return json.loads(base64.urlsafe_b64decode(payload))
-    except Exception:
+        v = HOST_ID_PATH.read_text().strip()
+        if v.startswith("urn:uuid:"):
+            return v
+    except OSError:
+        pass
+    v = f"urn:uuid:{uuid.uuid4()}"
+    _write_private(HOST_ID_PATH, v + "\n")
+    return v
+
+
+def load_record() -> dict:
+    try:
+        d = json.loads(AUTH_PATH.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, json.JSONDecodeError):
         return {}
 
 
-def _account_id_from_id_token(id_token: str) -> str:
-    c = _jwt_claims(id_token)
-    auth = c.get("https://api.openai.com/auth") or {}
-    return (auth.get("chatgpt_account_id") or c.get("chatgpt_account_id")
-            or auth.get("account_id") or c.get("account_id") or "")
+def _save_record(rec: dict) -> None:
+    _write_private(AUTH_PATH, json.dumps(rec, indent=2))
 
 
-def _access_token_expiring(access_token: str) -> bool:
-    exp = _jwt_claims(access_token).get("exp")
-    if not isinstance(exp, (int, float)):
-        return True  # unknown → refresh to be safe
-    return time.time() >= (exp - EXPIRY_SKEW)
-
-
-# ---------- token store ----------
-def load_tokens() -> dict | None:
-    if AUTH_PATH.exists():
-        try:
-            return json.loads(AUTH_PATH.read_text())
-        except (json.JSONDecodeError, OSError):
-            return None
-    return None
-
-
-def _save_tokens(tokens: dict) -> None:
-    AUTH_PATH.parent.mkdir(parents=True, exist_ok=True)
-    AUTH_PATH.write_text(json.dumps(tokens, indent=2))
-    try:
-        AUTH_PATH.chmod(0o600)
-    except OSError:
-        pass
-
-
-def _store(access_token, refresh_token, id_token) -> dict:
-    tokens = {
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "id_token": id_token,
-        "account_id": _account_id_from_id_token(id_token),
-        "saved_at": time.time(),
-    }
-    _save_tokens(tokens)
-    return tokens
+def _has_plan(rec: dict) -> bool:
+    return bool(rec.get("access_token")) and PLAN_SCOPE in (rec.get("scopes") or [])
 
 
 def is_linked() -> bool:
-    t = load_tokens()
-    return bool(t and t.get("access_token"))
+    return _has_plan(load_record())
 
 
 def status() -> dict:
-    t = load_tokens()
-    if not t or not t.get("access_token"):
-        return {"linked": False}
-    return {"linked": True, "account_id": t.get("account_id", ""),
-            "expiring": _access_token_expiring(t["access_token"])}
+    rec = load_record()
+    if rec.get("access_token"):
+        return {"linked": _has_plan(rec), "email": rec.get("email", ""),
+                "plan_enabled": _has_plan(rec)}
+    return {"linked": False, "email": rec.get("email", ""),
+            "old_signin": LEGACY_AUTH_PATH.exists()}
 
 
-def logout() -> None:
-    if AUTH_PATH.exists():
-        AUTH_PATH.unlink()
+def _clear_tokens(rec: dict) -> None:
+    """Drop the tokens, keep the account/client mapping for the next sign-in."""
+    for k in ("access_token", "refresh_token", "id_token", "expires_at",
+              "earliest_refresh_at", "expires_in"):
+        rec.pop(k, None)
+    rec["scopes"] = []
+    _save_record(rec)
 
 
-# ---------- device-code login (server drives this: start, then poll) ----------
-async def device_start() -> dict:
-    async with httpx.AsyncClient(timeout=30) as c:
-        r = await c.post(USERCODE_URL, json={"client_id": CLIENT_ID})
-    r.raise_for_status()
-    d = r.json()
-    if not d.get("user_code") or not d.get("device_auth_id"):
-        raise RuntimeError("device code request incomplete")
-    return {
-        "user_code": d["user_code"],
-        "device_auth_id": d["device_auth_id"],
-        "interval": max(3, int(d.get("interval", 5))),
-        "verify_url": VERIFY_URL,
-    }
+# ---------- ID token (RS256, verified against OpenAI's JWKS) ----------
+_SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
 
 
-async def device_poll(device_auth_id: str, user_code: str) -> dict:
-    """One poll. Returns {'status': 'pending'|'authorized', ...}."""
-    async with httpx.AsyncClient(timeout=30) as c:
-        r = await c.post(DEVICE_TOKEN_URL,
-                         json={"device_auth_id": device_auth_id, "user_code": user_code})
-    if r.status_code in (202, 428) or (r.status_code == 400 and "pending" in r.text.lower()):
-        return {"status": "pending"}
-    r.raise_for_status()
-    d = r.json()
-    if not d.get("access_token"):
-        return {"status": "pending"}
-    _store(d["access_token"], d.get("refresh_token", ""), d.get("id_token", ""))
-    return {"status": "authorized", "account_id": _account_id_from_id_token(d.get("id_token", ""))}
+def _rsa_verify(n: int, e: int, signing_input: bytes, sig: bytes) -> bool:
+    k = (n.bit_length() + 7) // 8
+    if n.bit_length() < 2048 or len(sig) != k:
+        return False
+    s = int.from_bytes(sig, "big")
+    if s >= n:
+        return False
+    em = pow(s, e, n).to_bytes(k, "big")
+    t = _SHA256_DIGEST_INFO + hashlib.sha256(signing_input).digest()
+    if k < len(t) + 11:
+        return False
+    expected = b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t
+    return hmac.compare_digest(em, expected)
 
 
-# ---------- browser OAuth (authorization-code + PKCE) ----------
-# What `codex login` itself does: open {ISSUER}/oauth/authorize in the
-# browser, catch the redirect on a loopback listener (the client's registered
-# ports), exchange the code. Needs NO account setting — unlike the device
-# flow, which is an OpenAI beta that's off by default. This is the primary
-# path; the device flow stays for headless/remote boxes.
-AUTHORIZE_URL = f"{ISSUER}/oauth/authorize"
-BROWSER_PORTS = (1455, 1457)  # registered loopback redirect ports
-BROWSER_TIMEOUT = 600
-
-_browser: dict = {"status": "idle"}  # one flow at a time
-
-
-def browser_status() -> dict:
-    return {"status": _browser.get("status", "idle"),
-            "error": _browser.get("error", "")}
+async def _jwks(force=False) -> dict:
+    if force or not _jwks_cache["keys"] or time.time() - _jwks_cache["at"] > 3600:
+        async with _client() as c:
+            r = await c.get(JWKS_URL)
+        r.raise_for_status()
+        keys = {}
+        for k in r.json().get("keys", []):
+            if k.get("kty") == "RSA" and k.get("kid") and k.get("use", "sig") == "sig":
+                keys[k["kid"]] = (int.from_bytes(_b64url_decode(k["n"]), "big"),
+                                  int.from_bytes(_b64url_decode(k["e"]), "big"))
+        _jwks_cache.update(keys=keys, at=time.time())
+    return _jwks_cache["keys"]
 
 
-async def _browser_close():
-    server = _browser.pop("server", None)
+async def verify_id_token(id_token: str, client_id: str, nonce: str) -> dict:
+    """Return the claims of a valid ID token, or raise ChatGPTError."""
+    try:
+        h64, p64, s64 = id_token.split(".")
+        header = json.loads(_b64url_decode(h64))
+        claims = json.loads(_b64url_decode(p64))
+        sig = _b64url_decode(s64)
+    except (ValueError, TypeError):
+        raise ChatGPTError("OpenAI sent an ID token Poseidon could not read. Sign in again.")
+    if header.get("alg") != "RS256":
+        raise ChatGPTError("The ID token is not signed the way OpenAI documents (RS256).")
+    keys = await _jwks()
+    if header.get("kid") not in keys:
+        keys = await _jwks(force=True)  # OpenAI may have rotated its keys
+    key = keys.get(header.get("kid"))
+    if not key or not _rsa_verify(*key, f"{h64}.{p64}".encode(), sig):
+        raise ChatGPTError("The ID token's signature did not check out. Sign in again.")
+    now = time.time()
+    aud = claims.get("aud")
+    auds = aud if isinstance(aud, list) else [aud]
+    if claims.get("iss") != ISSUER:
+        raise ChatGPTError("The ID token came from an unexpected issuer.")
+    if client_id not in auds or (len(auds) > 1 and claims.get("azp") != client_id):
+        raise ChatGPTError("The ID token was issued for a different app.")
+    if not isinstance(claims.get("exp"), (int, float)) or claims["exp"] < now - CLOCK_LEEWAY:
+        raise ChatGPTError("The ID token has expired. Sign in again.")
+    if not hmac.compare_digest(str(claims.get("nonce", "")), nonce):
+        raise ChatGPTError("The ID token does not belong to this sign-in. Sign in again.")
+    if not claims.get("sub"):
+        raise ChatGPTError("The ID token has no account identity.")
+    return claims
+
+
+# ---------- sign-in ----------
+_pending: dict = {"status": "idle"}  # one attempt at a time
+
+
+def signin_status() -> dict:
+    return {"status": _pending.get("status", "idle"), "error": _pending.get("error", ""),
+            "warning": _pending.get("warning", "")}
+
+
+async def _close_listener():
+    server = _pending.pop("server", None)
     if server:
         server.close()
         try:
@@ -167,178 +224,346 @@ async def _browser_close():
             pass
 
 
-async def browser_start() -> dict:
-    import hashlib
-    import secrets
-    from urllib.parse import urlencode
-
-    await _browser_close()  # drop any previous flow's listener
-    verifier = base64.urlsafe_b64encode(secrets.token_bytes(64)).rstrip(b"=").decode()
-    challenge = base64.urlsafe_b64encode(
-        hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-    state = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode()
-
-    server = None
-    port = None
-    for p in BROWSER_PORTS:
+async def _listen():
+    for port in (PREFERRED_PORT, 0):
         try:
-            server = await asyncio.start_server(_browser_callback, "127.0.0.1", p)
-            port = p
-            break
+            server = await asyncio.start_server(_on_connection, "127.0.0.1", port)
+            return server, server.sockets[0].getsockname()[1]
         except OSError:
             continue
-    if server is None:
-        raise RuntimeError(
-            "ports 1455/1457 are in use (another ChatGPT sign-in running? Codex CLI?) — "
-            "close it and retry, or use the device code")
+    raise ChatGPTError("Poseidon could not open a port on 127.0.0.1 for the sign-in callback.")
 
-    redirect_uri = f"http://localhost:{port}/auth/callback"
-    _browser.clear()
-    _browser.update({"status": "waiting", "error": "", "state": state,
-                     "verifier": verifier, "redirect_uri": redirect_uri,
-                     "server": server})
 
-    async def _expire(expected_state: str):
-        await asyncio.sleep(BROWSER_TIMEOUT)
-        if _browser.get("state") == expected_state and _browser.get("status") == "waiting":
-            _browser["status"] = "error"
-            _browser["error"] = "sign-in timed out — try again"
-            await _browser_close()
-
-    asyncio.ensure_future(_expire(state))
-
-    qs = urlencode({
+async def begin_signin() -> dict:
+    """Start the listener and return the URL to open in the browser."""
+    await _close_listener()
+    rec = load_record()
+    issued = rec.get("client_id") or ""
+    verifier = _b64url(secrets.token_bytes(48))
+    state, nonce = _b64url(secrets.token_bytes(32)), _b64url(secrets.token_bytes(32))
+    server, port = await _listen()
+    redirect_uri = f"http://127.0.0.1:{port}{CALLBACK_PATH}"
+    params = {
+        "client_id": issued or REGISTRATION_CLIENT,
         "response_type": "code",
-        "client_id": CLIENT_ID,
         "redirect_uri": redirect_uri,
-        # the scope set the Codex CLI itself requests for this client
-        "scope": "openid profile email offline_access",
-        "code_challenge": challenge,
-        "code_challenge_method": "S256",
-        "id_token_add_organizations": "true",
-        "codex_cli_simplified_flow": "true",
+        "scope": SCOPES,
+        "resource": RESOURCE,
         "state": state,
-        "originator": "codex_cli_rs",
-    })
-    return {"auth_url": f"{AUTHORIZE_URL}?{qs}", "status": "waiting"}
+        "nonce": nonce,
+        "code_challenge": _b64url(hashlib.sha256(verifier.encode()).digest()),
+        "code_challenge_method": "S256",
+        "ext_agent_host_id": host_id(),
+    }
+    if issued:
+        if rec.get("id_token"):
+            params["id_token_hint"] = rec["id_token"]
+        if rec.get("email"):
+            params["login_hint"] = rec["email"]
+    else:
+        params["agent_name_hint"] = AGENT_NAME
+    _pending.clear()
+    _pending.update(status="waiting", error="", warning="", state=state, nonce=nonce,
+                    verifier=verifier, redirect_uri=redirect_uri, client_id=issued,
+                    subject=rec.get("subject", "") if issued else "", server=server)
+
+    async def expire(expected):
+        await asyncio.sleep(SIGNIN_TIMEOUT)
+        if _pending.get("state") == expected and _pending.get("status") == "waiting":
+            _pending.update(status="error", error="The sign-in timed out. Try again.")
+            await _close_listener()
+
+    asyncio.ensure_future(expire(state))
+    # Holds id_token_hint on reauthorization: return it, never log it.
+    return {"auth_url": f"{AUTHORIZE_URL}?{urlencode(params)}", "status": "waiting"}
 
 
-async def _browser_respond(writer, status: int, message: str):
-    body = (f"<!doctype html><meta charset='utf-8'><title>Poseidon</title>"
-            f"<body style='font-family:system-ui;display:grid;place-items:center;height:90vh'>"
-            f"<div style='text-align:center;max-width:28rem'><div style='font-size:2.4rem'>🔱</div>"
-            f"<p>{message}</p></div></body>").encode()
-    head = (f"HTTP/1.1 {status} {'OK' if status == 200 else 'Error'}\r\n"
-            f"Content-Type: text/html; charset=utf-8\r\nContent-Length: {len(body)}\r\n"
-            f"Connection: close\r\n\r\n").encode()
-    writer.write(head + body)
+def _fail(msg: str) -> tuple[int, str]:
+    _pending.update(status="error", error=msg)
+    return 400, msg
+
+
+async def handle_callback(query: dict) -> tuple[int, str]:
+    """Validate the loopback callback, exchange the code, store the account.
+    Returns (HTTP status, message for the browser tab)."""
+    q = {k: (v[0] if isinstance(v, list) else v) for k, v in query.items()}
+    if _pending.get("status") != "waiting" or not hmac.compare_digest(
+            str(q.get("state", "")), str(_pending.get("state", ""))):
+        return 400, "This sign-in does not match the one Poseidon started. Start again from Poseidon."
+    if q.get("iss") and q["iss"] != ISSUER:
+        return _fail("The sign-in came back from an unexpected issuer.")
+    if q.get("error"):
+        if q["error"] == "access_denied":
+            return _fail("ChatGPT plan use was not allowed. Sign in again and allow it, "
+                         "or use an API key instead.")
+        return _fail(f"Sign-in failed: {q.get('error_description') or q['error']}")
+    if not q.get("code"):
+        return _fail("The sign-in came back without a code. Try again.")
+
+    client_id = _pending["client_id"]
+    if client_id:
+        if q.get("client_id") and q["client_id"] != client_id:
+            return _fail("OpenAI returned a different app registration. Sign-in stopped.")
+    else:
+        client_id = q.get("client_id") or ""
+        if not client_id or client_id == REGISTRATION_CLIENT:
+            return _fail("Registration did not finish (no app id came back). Try again.")
+
+    try:
+        async with _client() as c:
+            r = await c.post(TOKEN_URL, data={
+                "grant_type": "authorization_code", "client_id": client_id,
+                "code": q["code"], "code_verifier": _pending["verifier"],
+                "redirect_uri": _pending["redirect_uri"], "resource": RESOURCE})
+    except httpx.HTTPError:
+        return _fail("Could not reach OpenAI to finish the sign-in. Check your connection and try again.")
+    if r.status_code >= 400:
+        code = _error_code(r)
+        if code == "invalid_grant":
+            return _fail("That sign-in code was already used or expired. Try again.")
+        return _fail(f"OpenAI refused the sign-in ({r.status_code} {code or ''}).".replace(" )", ")"))
+    tok = r.json()
+
+    try:
+        claims = await verify_id_token(tok.get("id_token", ""), client_id, _pending["nonce"])
+    except ChatGPTError as e:
+        return _fail(str(e))
+    except httpx.HTTPError:
+        return _fail("Could not fetch OpenAI's signing keys to check the sign-in. Try again.")
+    if _pending["subject"] and claims["sub"] != _pending["subject"]:
+        return _fail("You signed in as a different ChatGPT account than the saved one. Sign out first to switch.")
+
+    now = time.time()
+    scopes = sorted((tok.get("scope") or "").split())
+    rec = {
+        "email": claims.get("email", ""),
+        "issuer": ISSUER,
+        "subject": claims["sub"],
+        "client_id": client_id,
+        "ext_agent_host_id": host_id(),
+        "id_token": tok["id_token"],
+        "access_token": tok.get("access_token", ""),
+        "refresh_token": tok.get("refresh_token", ""),
+        "token_type": tok.get("token_type", "Bearer"),
+        "expires_in": tok.get("expires_in", 3600),
+        "expires_at": now + float(tok.get("expires_in", 3600)),
+        "earliest_refresh_at": tok.get("earliest_refresh_at"),
+        "scopes": scopes,
+        "saved_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _save_record(rec)
+    LEGACY_AUTH_PATH.unlink(missing_ok=True)
+    if PLAN_SCOPE not in scopes:
+        _pending.update(status="no_plan", warning=(
+            "Signed in, but ChatGPT plan use was not allowed, so Poseidon can't use it yet. "
+            "Sign in again and allow it, or use an API key."))
+        return 200, "Signed in, but ChatGPT plan use was not allowed. Return to Poseidon."
+    _pending["status"] = "authorized"
+    return 200, "Signed in. You can close this tab and return to Poseidon."
+
+
+async def _on_connection(reader, writer):
+    try:
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
+    except Exception:
+        writer.close()
+        return
+    status, message = 500, "Something went wrong. Return to Poseidon and try again."
+    try:
+        parts = head.split(b"\r\n", 1)[0].decode(errors="replace").split(" ")
+        target = urlparse(parts[1] if len(parts) > 1 else "/")
+        if target.path != CALLBACK_PATH:
+            status, message = 404, "Not the sign-in callback."
+        else:
+            status, message = await handle_callback(parse_qs(target.query))
+            if _pending.get("status") != "waiting":
+                asyncio.ensure_future(_close_listener())
+    except Exception:
+        _pending.update(status="error", error="The sign-in failed unexpectedly. Try again.")
+    body = ("<!doctype html><meta charset='utf-8'><title>Poseidon</title>"
+            "<body style='font-family:system-ui;display:grid;place-items:center;height:90vh'>"
+            f"<p style='max-width:28rem;text-align:center'>{_html(message)}</p></body>").encode()
+    writer.write((f"HTTP/1.1 {status} {'OK' if status == 200 else 'Error'}\r\n"
+                  f"Content-Type: text/html; charset=utf-8\r\nContent-Length: {len(body)}\r\n"
+                  "Connection: close\r\n\r\n").encode() + body)
     try:
         await writer.drain()
     finally:
         writer.close()
 
 
-async def _browser_callback(reader, writer):
-    from urllib.parse import parse_qs, urlparse
+def _html(s: str) -> str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-    try:
-        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
-    except Exception:
-        writer.close()
-        return
-    try:
-        request_line = head.split(b"\r\n", 1)[0].decode(errors="replace")
-        parts = request_line.split(" ")
-        target = urlparse(parts[1] if len(parts) > 1 else "/")
-        if target.path != "/auth/callback":
-            await _browser_respond(writer, 404, "Not the sign-in callback.")
-            return
-        q = parse_qs(target.query)
-        if q.get("state", [""])[0] != _browser.get("state"):
-            await _browser_respond(
-                writer, 400, "State mismatch — start the sign-in again from Poseidon.")
-            return
-        code = q.get("code", [""])[0]
-        if not code:
-            err = q.get("error_description", q.get("error", ["sign-in was cancelled"]))[0]
-            _browser["status"] = "error"
-            _browser["error"] = err
-            await _browser_respond(writer, 400, f"Sign-in failed: {err}")
-            await _browser_close()
-            return
-        async with httpx.AsyncClient(timeout=30) as c:
-            r = await c.post(TOKEN_URL, data={
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": _browser["redirect_uri"],
-                "client_id": CLIENT_ID,
-                "code_verifier": _browser["verifier"],
-            })
-        if r.status_code >= 400:
-            _browser["status"] = "error"
-            _browser["error"] = f"token exchange failed ({r.status_code})"
-            await _browser_respond(
-                writer, 502, "Token exchange failed — return to Poseidon and try again.")
-            await _browser_close()
-            return
-        d = r.json()
-        _store(d["access_token"], d.get("refresh_token", ""), d.get("id_token", ""))
-        _browser["status"] = "authorized"
-        await _browser_respond(
-            writer, 200, "Signed in — you can close this tab and return to Poseidon.")
-        await _browser_close()
-    except Exception as e:  # never leave the tab hanging
-        _browser["status"] = "error"
-        _browser["error"] = str(e)[:200]
+
+async def logout() -> dict:
+    """Revoke the refresh token at OpenAI, then clear the tokens here."""
+    rec = load_record()
+    LEGACY_AUTH_PATH.unlink(missing_ok=True)
+    revoked = not rec.get("refresh_token")
+    for attempt in range(3):
+        if revoked:
+            break
         try:
-            await _browser_respond(writer, 500, "Something went wrong — return to Poseidon and try again.")
-        except Exception:
+            async with _client() as c:
+                r = await c.post(REVOKE_URL, data={
+                    "token": rec["refresh_token"], "token_type_hint": "refresh_token",
+                    "client_id": rec.get("client_id", "")})
+            if r.status_code == 200:
+                revoked = True
+            elif r.status_code < 500:
+                break
+        except httpx.HTTPError:
             pass
-        await _browser_close()
+        if not revoked:
+            await asyncio.sleep(0.5 * (attempt + 1))
+    if rec:
+        _clear_tokens(rec)
+    return {"ok": True, "revoked": revoked}
 
 
-def import_codex_cli() -> bool:
-    """Reuse an existing `codex login` from ~/.codex/auth.json, if present."""
-    if not CODEX_CLI_AUTH.exists():
-        return False
+# ---------- tokens ----------
+def _error_code(r: httpx.Response) -> str:
     try:
-        d = json.loads(CODEX_CLI_AUTH.read_text())
-    except (json.JSONDecodeError, OSError):
-        return False
-    tok = d.get("tokens") or d
-    at = tok.get("access_token")
-    if not at:
-        return False
-    _store(at, tok.get("refresh_token", ""), tok.get("id_token", ""))
-    return True
+        d = r.json()
+    except ValueError:
+        return ""
+    err = d.get("error")
+    if isinstance(err, dict):
+        return err.get("code") or err.get("type") or ""
+    return err or d.get("code") or ""
 
 
-async def _refresh(tokens: dict) -> dict:
-    rt = tokens.get("refresh_token")
-    if not rt:
-        raise RuntimeError("codex: no refresh token — sign in again")
-    async with httpx.AsyncClient(timeout=30) as c:
-        r = await c.post(TOKEN_URL, json={
-            "grant_type": "refresh_token", "refresh_token": rt, "client_id": CLIENT_ID})
+_DEAD_REFRESH = {"invalid_grant", "invalid_refresh_token", "token_expired",
+                 "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"}
+
+
+async def _refresh(rec: dict) -> dict:
+    if not rec.get("refresh_token"):
+        _clear_tokens(rec)
+        raise SignInRequired("Your ChatGPT sign-in has ended. Sign in again in Settings.")
+    try:
+        async with _client() as c:
+            r = await c.post(TOKEN_URL, data={
+                "grant_type": "refresh_token", "client_id": rec["client_id"],
+                "refresh_token": rec["refresh_token"], "resource": RESOURCE})
+    except httpx.HTTPError:
+        raise ChatGPTError("Could not reach OpenAI to renew your ChatGPT sign-in. Try again shortly.")
     if r.status_code >= 400:
-        raise RuntimeError(f"codex refresh failed ({r.status_code}) — sign in again")
+        code = _error_code(r)
+        if code in _DEAD_REFRESH:
+            _clear_tokens(rec)
+            raise SignInRequired("Your ChatGPT sign-in has ended. Sign in again in Settings.")
+        if code == "invalid_client":
+            raise ChatGPTError("OpenAI no longer recognises Poseidon's registration (invalid_client). "
+                               "Sign out and sign in again.")
+        raise ChatGPTError(f"Could not renew your ChatGPT sign-in ({r.status_code}). Try again shortly.")
+    tok = r.json()
+    now = time.time()
+    rec.update(access_token=tok["access_token"],
+               refresh_token=tok.get("refresh_token", rec["refresh_token"]),
+               expires_in=tok.get("expires_in", 3600),
+               expires_at=now + float(tok.get("expires_in", 3600)),
+               earliest_refresh_at=tok.get("earliest_refresh_at"))
+    if tok.get("scope"):
+        rec["scopes"] = sorted(tok["scope"].split())
+    _save_record(rec)
+    return rec
+
+
+def _needs_refresh(rec: dict) -> bool:
+    now = time.time()
+    exp = float(rec.get("expires_at") or 0)
+    if now >= exp:
+        return True
+    early = rec.get("earliest_refresh_at")
+    if isinstance(early, (int, float)) and now < early:
+        return False
+    return now >= exp - EXPIRY_SKEW
+
+
+async def valid_record() -> dict:
+    rec = load_record()
+    if not rec.get("access_token"):
+        if LEGACY_AUTH_PATH.exists():
+            raise SignInRequired("Poseidon now signs in to ChatGPT through OpenAI's route for "
+                                 "open-source apps. Sign in again in Settings.")
+        raise SignInRequired("Not signed in to ChatGPT. Sign in in Settings.")
+    if PLAN_SCOPE not in rec.get("scopes", []):
+        raise SignInRequired("ChatGPT plan use isn't allowed for this sign-in. Sign in again and "
+                             "allow it, or use an API key.")
+    if _needs_refresh(rec):
+        async with _refresh_lock:  # rotating refresh tokens: one refresh at a time
+            rec = load_record()
+            if _needs_refresh(rec):
+                rec = await _refresh(rec)
+    return rec
+
+
+# ---------- errors from the Responses API ----------
+_USAGE_LINK = "Open ChatGPT, then Settings > Usage, to see your limits."
+_CODE_MESSAGES = {
+    "subscription_sharing_usage_limit_exceeded":
+        "You've reached the usage limit for ChatGPT plan use in Poseidon. " + _USAGE_LINK,
+    "subscription_sharing_usage_unavailable":
+        "ChatGPT couldn't check your plan's usage right now. Try again in a minute.",
+    "subscription_sharing_user_not_eligible":
+        "Your ChatGPT plan or workspace can't be used from other apps.",
+    "subscription_sharing_user_unavailable":
+        "ChatGPT couldn't load your account right now. Try again in a minute.",
+    "subscription_sharing_invalid_user":
+        "ChatGPT couldn't validate your sign-in. Sign out and sign in again in Settings.",
+    "subscription_sharing_route_not_supported":
+        "ChatGPT refused this kind of request from Poseidon.",
+}
+
+
+def _api_error(status: int, body: str, request_id: str, code: str = "", param: str = "",
+               message: str = "") -> ChatGPTError:
+    if not code and body:
+        try:
+            d = json.loads(body)
+            err = d.get("error") if isinstance(d.get("error"), dict) else {}
+            code, param = err.get("code") or "", err.get("param") or ""
+            message = err.get("message") or d.get("detail") or ""
+        except (ValueError, AttributeError):
+            message = body[:300]
+    text = _CODE_MESSAGES.get(code)
+    if code == "subscription_sharing_unsupported_capability":
+        text = f"ChatGPT plan use doesn't support part of this request ({param or 'unknown'})."
+    if not text:
+        if status == 401:
+            text = "ChatGPT didn't accept the sign-in. Sign out and sign in again in Settings."
+        elif status == 403:
+            text = f"ChatGPT refused the request: {message or 'permission or region check'}."
+        elif status == 503:
+            text = "ChatGPT plan use is unavailable right now. Try again shortly."
+        else:
+            text = f"ChatGPT returned an error{f' ({status})' if status else ''}: {message or code or 'unknown'}."
+    ref = f" [{code}]" if code else ""
+    rid = f" (request {request_id})" if request_id else ""
+    err = SignInRequired if code == "subscription_sharing_invalid_user" else ChatGPTError
+    return err(text + ref + rid)
+
+
+# ---------- models ----------
+async def list_models() -> list[dict]:
+    rec = await valid_record()
+    async with _client() as c:
+        r = await c.get(f"{API}/models", headers={"Authorization": f"Bearer {rec['access_token']}"})
+    if r.status_code >= 400:
+        raise _api_error(r.status_code, r.text, r.headers.get("x-request-id", ""))
     d = r.json()
-    return _store(d["access_token"], d.get("refresh_token", rt),
-                  d.get("id_token", tokens.get("id_token", "")))
-
-
-async def _valid_tokens() -> dict:
-    tokens = load_tokens()
-    if not tokens or not tokens.get("access_token"):
-        raise RuntimeError("codex: not signed in")
-    if _access_token_expiring(tokens["access_token"]):
-        tokens = await _refresh(tokens)
-    return tokens
+    rows = d.get("models") if isinstance(d.get("models"), list) else d.get("data", [])
+    return [{"slug": m.get("slug") or m.get("id"),
+             "display_name": m.get("display_name") or m.get("slug") or m.get("id")}
+            for m in rows if m.get("visibility") == "list" and (m.get("slug") or m.get("id"))]
 
 
 # ---------- chat-completions <-> Responses translation ----------
 def _to_responses(messages: list) -> tuple[str, list]:
-    """Return (instructions, input_items). System messages become instructions."""
+    """(instructions, input items). System messages become instructions: this
+    route rejects system-role items."""
     instructions, items = [], []
     for m in messages:
         role = m.get("role")
@@ -347,109 +572,113 @@ def _to_responses(messages: list) -> tuple[str, list]:
                 instructions.append(m["content"])
             continue
         if role == "tool":
-            items.append({"type": "function_call_output",
-                          "call_id": m.get("tool_call_id", ""),
+            items.append({"type": "function_call_output", "call_id": m.get("tool_call_id", ""),
                           "output": m.get("content", "")})
             continue
         if role == "assistant" and m.get("tool_calls"):
-            for tc in m["tool_calls"]:
-                fn = tc.get("function", {})
-                items.append({"type": "function_call", "call_id": tc.get("id", ""),
-                              "name": fn.get("name", ""), "arguments": fn.get("arguments", "")})
             if m.get("content"):
                 items.append({"type": "message", "role": "assistant",
                               "content": [{"type": "output_text", "text": m["content"]}]})
+            for tc in m["tool_calls"]:
+                fn = tc.get("function", {})
+                items.append({"type": "function_call", "call_id": tc.get("id", ""),
+                              "namespace": NAMESPACE, "name": fn.get("name", ""),
+                              "arguments": fn.get("arguments", "")})
             continue
         text = m.get("content")
         if isinstance(text, str) and text:
             tt = "output_text" if role == "assistant" else "input_text"
-            items.append({"type": "message", "role": role,
-                          "content": [{"type": tt, "text": text}]})
+            items.append({"type": "message", "role": role, "content": [{"type": tt, "text": text}]})
     return "\n\n".join(instructions), items
 
 
 def _responses_tools(tools: list | None) -> list | None:
     if not tools:
         return None
-    out = []
-    for t in tools:
-        fn = t.get("function", {})
-        out.append({"type": "function", "name": fn.get("name"),
-                    "description": fn.get("description", ""),
-                    "parameters": fn.get("parameters", {})})
-    return out
+    fns = [{"type": "function", "name": t.get("function", {}).get("name"),
+            "description": t.get("function", {}).get("description", ""),
+            "parameters": t.get("function", {}).get("parameters", {})} for t in tools]
+    return [{"type": "namespace", "name": NAMESPACE,
+             "description": "Poseidon's tools for files, commands, tasks and connected apps.",
+             "tools": fns}]
 
 
-def _headers(tokens: dict) -> dict:
-    return {
-        "Authorization": f"Bearer {tokens['access_token']}",
-        "chatgpt-account-id": tokens.get("account_id", ""),
-        "OpenAI-Beta": "responses=experimental",
-        "originator": "codex_cli_rs",
-        "session_id": str(uuid.uuid4()),
-        "Content-Type": "application/json",
-    }
+def _usage(resp: dict):
+    u = (resp or {}).get("usage")
+    if not u:
+        return None
+    return {"prompt_tokens": u.get("input_tokens", 0), "completion_tokens": u.get("output_tokens", 0)}
 
 
-async def responses_request(model: str, messages: list, tools: list | None,
-                            on_delta=None) -> dict:
-    """Make a Codex Responses call, return the OpenAI chat-completions shape
-    {choices:[{message}], usage} so the orchestrator loop is unchanged."""
-    tokens = await _valid_tokens()
+async def responses_request(model: str, messages: list, tools: list | None, on_delta=None) -> dict:
+    """One Responses call on the user's ChatGPT plan, returned in the
+    chat-completions shape {choices:[{message}], usage} the orchestrator uses.
+    Only a stream that reaches response.completed counts as a reply."""
+    rec = await valid_record()
     instructions, items = _to_responses(messages)
-    # store=False is REQUIRED by the ChatGPT-subscription backend (it rejects
-    # storable requests with 400 "Store must be set to false" — QA 2026-07-20).
+    # store/stream are required; temperature, max_output_tokens, metadata, user
+    # and the like are rejected on this route, so they are never sent.
     body = {"model": model, "instructions": instructions, "input": items,
-            "stream": True, "store": False}
+            "store": False, "stream": True}
     rtools = _responses_tools(tools)
     if rtools:
         body["tools"] = rtools
-        body["tool_choice"] = "auto"
+    headers = {"Authorization": f"Bearer {rec['access_token']}", "Content-Type": "application/json"}
 
-    content, tool_calls, usage = "", {}, None
-    async with httpx.AsyncClient(timeout=300) as c:
-        async with c.stream("POST", RESPONSES_URL, json=body, headers=_headers(tokens)) as r:
-            if r.status_code >= 400:
-                text = (await r.aread()).decode(errors="replace")[:400]
-                raise RuntimeError(f"codex responses {r.status_code}: {text}")
-            async for line in r.aiter_lines():
-                if not line.startswith("data:"):
-                    continue
-                raw = line[5:].strip()
-                if not raw or raw == "[DONE]":
-                    continue
-                try:
-                    ev = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                etype = ev.get("type", "")
-                if etype == "response.output_text.delta":
-                    piece = ev.get("delta", "")
-                    content += piece
-                    if on_delta and piece:
-                        await on_delta(piece)
-                elif etype == "response.output_item.added" and ev.get("item", {}).get("type") == "function_call":
-                    it = ev["item"]
-                    tool_calls[it.get("id", it.get("call_id", ""))] = {
-                        "id": it.get("call_id", it.get("id", "")), "type": "function",
-                        "function": {"name": it.get("name", ""), "arguments": ""}}
-                elif etype == "response.function_call_arguments.delta":
-                    tc = _find_tc(tool_calls, ev.get("item_id"))
-                    if tc:
-                        tc["function"]["arguments"] += ev.get("delta", "")
-                elif etype == "response.completed":
-                    u = ev.get("response", {}).get("usage")
-                    if u:
-                        usage = {"prompt_tokens": u.get("input_tokens", 0),
-                                 "completion_tokens": u.get("output_tokens", 0)}
+    content, calls, usage, completed = "", {}, None, False
+    try:
+        async with _client(timeout=300) as c:
+            async with c.stream("POST", f"{API}/responses", json=body, headers=headers) as r:
+                rid = r.headers.get("x-request-id", "")
+                if r.status_code >= 400:
+                    raise _api_error(r.status_code, (await r.aread()).decode(errors="replace"), rid)
+                async for line in r.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    raw = line[5:].strip()
+                    if not raw or raw == "[DONE]":
+                        continue
+                    try:
+                        ev = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    et = ev.get("type", "")
+                    if et == "response.output_text.delta":
+                        piece = ev.get("delta", "")
+                        content += piece
+                        if on_delta and piece:
+                            await on_delta(piece)
+                    elif et in ("response.output_item.added", "response.output_item.done"):
+                        it = ev.get("item", {})
+                        if it.get("type") == "function_call":
+                            tc = calls.setdefault(it.get("id") or it.get("call_id"), {
+                                "id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                            tc["id"] = it.get("call_id") or tc["id"]
+                            tc["function"]["name"] = it.get("name") or tc["function"]["name"]
+                            if et == "response.output_item.done" and "arguments" in it:
+                                tc["function"]["arguments"] = it["arguments"]
+                    elif et == "response.function_call_arguments.delta":
+                        tc = calls.get(ev.get("item_id"))
+                        if tc:
+                            tc["function"]["arguments"] += ev.get("delta", "")
+                    elif et == "response.completed":
+                        completed = True
+                        usage = _usage(ev.get("response"))
+                    elif et == "response.failed":
+                        err = (ev.get("response") or {}).get("error") or {}
+                        raise _api_error(0, "", rid, err.get("code") or "unknown_error",
+                                         err.get("param") or "", err.get("message") or "")
+                    elif et == "response.incomplete":
+                        why = ((ev.get("response") or {}).get("incomplete_details") or {}).get("reason")
+                        raise ChatGPTError(f"ChatGPT stopped the reply before it finished ({why or 'incomplete'}).")
+                    elif et == "error":
+                        raise _api_error(0, "", rid, ev.get("code") or "", ev.get("param") or "",
+                                         ev.get("message") or "")
+    except httpx.HTTPError:
+        completed = False
+    if not completed:
+        raise ChatGPTError("The reply from ChatGPT was cut off before it finished. Try again.")
     msg = {"role": "assistant", "content": content or None}
-    calls = list(tool_calls.values())
     if calls:
-        msg["tool_calls"] = calls
+        msg["tool_calls"] = list(calls.values())
     return {"choices": [{"message": msg}], "usage": usage}
-
-
-def _find_tc(tool_calls: dict, item_id):
-    if item_id in tool_calls:
-        return tool_calls[item_id]
-    return next(iter(tool_calls.values()), None) if tool_calls else None

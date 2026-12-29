@@ -1241,114 +1241,79 @@ function fillRules() {
   });
 }
 
-/* ---------- Codex (ChatGPT-subscription) sign-in ---------- */
+/* ---------- ChatGPT plan sign-in (OpenAI's route for open-source apps) ---------- */
 let codexPoll = null;
 
 async function refreshCodexStatus() {
   const s = await fetch("/api/codex/status").then((r) => r.json()).catch(() => ({}));
   const badge = $("codex-status");
-  badge.textContent = s.linked ? (s.expiring ? "linked (refreshing)" : "linked ✓") : "not linked";
-  $("codex-logout").hidden = !s.linked;
-  $("codex-signin").textContent = s.linked ? "Re-link" : "Sign in with ChatGPT";
+  badge.hidden = false;
+  badge.textContent = s.linked ? `signed in${s.email ? " as " + s.email : ""}`
+    : s.old_signin ? "sign in again" : "not signed in";
+  $("codex-logout").hidden = !(s.linked || s.plan_enabled === false);
+  $("codex-signin").textContent = s.linked ? "Sign in again" : "Continue with ChatGPT";
 }
 
+// After sign-in: pick a model from the account's own list, then use it.
 async function codexLinked(flow) {
-  await fetch("/api/codex/use", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: "gpt-5.5" }) });
-  flow.innerHTML = '✓ Signed in — Poseidon is now using your ChatGPT subscription (gpt-5.5).';
+  flow.hidden = false;
+  flow.textContent = "Loading your ChatGPT models…";
+  const r = await fetch("/api/codex/models");
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || !(d.models || []).length) {
+    flow.textContent = d.detail || "Your ChatGPT account lists no models Poseidon can use.";
+    refreshCodexStatus();
+    return;
+  }
+  flow.innerHTML = `Signed in. Pick a model:
+    <select id="codex-model">${d.models.map((m) => `<option value="${esc(m.slug)}">${esc(m.display_name)}</option>`).join("")}</select>
+    <button class="ghost mini" id="codex-use" type="button">Use it</button>`;
+  $("codex-use").onclick = async () => {
+    const model = $("codex-model").value;
+    const u = await fetch("/api/codex/use", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model }) });
+    const ud = await u.json().catch(() => ({}));
+    flow.textContent = u.ok ? `Connected. Poseidon now uses your ChatGPT plan (${ud.model}).` : (ud.detail || "Could not switch to ChatGPT.");
+    await refreshConnUI();
+    refreshCodexStatus();
+  };
   refreshCodexStatus();
 }
 
-function wireDeviceLink() {
-  const link = $("codex-device-link");
-  if (link) link.onclick = (e) => { e.preventDefault(); codexDeviceFlow(); };
-}
-
-// Primary: browser OAuth (what `codex login` does) — no account settings needed.
 $("codex-signin").onclick = async () => {
   const flow = $("codex-flow");
   flow.hidden = false;
-  flow.innerHTML = "Starting…";
+  flow.textContent = "Starting…";
   const r = await fetch("/api/codex/browser-start", { method: "POST" });
   if (!r.ok) {
     const detail = (await r.json().catch(() => ({}))).detail;
-    flow.innerHTML = `${esc(detail || `Couldn't start the sign-in (HTTP ${r.status}).`)}
-      <br /><a href="#" id="codex-device-link">Use a device code instead</a>`;
-    wireDeviceLink();
+    flow.textContent = detail || `Couldn't start the sign-in (HTTP ${r.status}).`;
     return;
   }
   const d = await r.json();
-  window.open(d.auth_url, "_blank");
-  flow.innerHTML = `A ChatGPT sign-in tab just opened — finish signing in there.
+  window.open(d.auth_url, "_blank", "noopener");
+  flow.innerHTML = `A ChatGPT sign-in tab just opened. Finish signing in there.
     If nothing opened, <a href="${esc(d.auth_url)}" target="_blank" rel="noopener">click here</a>.
-    <div class="muted" id="codex-poll-note">waiting for you to sign in…</div>
-    <a href="#" id="codex-device-link" class="muted">Poseidon running on a remote box? Use a device code instead</a>`;
-  wireDeviceLink();
+    <div class="muted">Waiting for you to sign in…</div>`;
   clearInterval(codexPoll);
   codexPoll = setInterval(async () => {
     const p = await fetch("/api/codex/browser-status").then((x) => x.json()).catch(() => ({}));
     if (p.status === "authorized") {
       clearInterval(codexPoll);
       await codexLinked(flow);
-    } else if (p.status === "error") {
+    } else if (p.status === "no_plan" || p.status === "error") {
       clearInterval(codexPoll);
-      flow.innerHTML = `Sign-in failed: ${esc(p.error || "unknown error")}
-        <br /><a href="#" id="codex-device-link">Try a device code instead</a>`;
-      wireDeviceLink();
+      flow.textContent = p.status === "no_plan" ? p.warning : `Sign-in failed: ${p.error || "unknown error"}`;
+      refreshCodexStatus();
     }
   }, 2000);
 };
 
-// Fallback: device-code flow (for headless/remote boxes). OpenAI beta —
-// requires ChatGPT Settings -> Security -> "Device code login" to be on.
-async function codexDeviceFlow() {
-  const flow = $("codex-flow");
-  flow.hidden = false;
-  flow.innerHTML = "Starting…";
-  clearInterval(codexPoll);
-  const r = await fetch("/api/codex/start", { method: "POST" });
-  if (!r.ok) {
-    const detail = (await r.json().catch(() => ({}))).detail;
-    flow.textContent = detail && detail !== "Not Found"
-      ? detail
-      : `Couldn't start the sign-in (HTTP ${r.status}). If you're running an older Poseidon, update and restart it.`;
-    return;
-  }
-  const d = await r.json();
-  flow.innerHTML = `<b>First, one ChatGPT setting:</b> device code login is an OpenAI beta that's
-    <i>off by default</i>. In ChatGPT go to <b>Settings → Security → Device code login</b> and turn it on
-    (workspace accounts: your admin enables it under workspace permissions). Skip this if you've done it before.
-    <br /><br />Then go to <a href="${esc(d.verify_url)}" target="_blank" rel="noopener">${esc(d.verify_url)}</a>
-    (signed in to chatgpt.com in that browser) and enter code <b class="codex-code">${esc(d.user_code)}</b>.
-    <div class="muted" id="codex-poll-note">waiting for you to authorize… (if that page shows "not found",
-    the setting above is still off)</div>`;
-  codexPoll = setInterval(async () => {
-    const p = await fetch("/api/codex/poll", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ device_auth_id: d.device_auth_id, user_code: d.user_code }) })
-      .then((x) => x.json()).catch(() => ({ status: "pending" }));
-    if (p.status === "authorized") {
-      clearInterval(codexPoll);
-      await codexLinked(flow);
-    }
-  }, (d.interval || 5) * 1000);
-}
-
-$("codex-import").onclick = async () => {
-  const r = await fetch("/api/codex/import", { method: "POST" }).then((x) => x.json());
-  const flow = $("codex-flow");
-  flow.hidden = false;
-  if (r.ok) {
-    await fetch("/api/codex/use", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: "gpt-5.5" }) });
-    flow.innerHTML = "✓ Imported your Codex CLI login — using ChatGPT subscription.";
-    refreshCodexStatus();
-  } else {
-    flow.textContent = "No Codex CLI login found (~/.codex/auth.json). Use Sign in with ChatGPT instead.";
-  }
-};
-
 $("codex-logout").onclick = async () => {
   clearInterval(codexPoll);
-  await fetch("/api/codex/logout", { method: "POST" });
-  $("codex-flow").hidden = true;
+  const r = await fetch("/api/codex/logout", { method: "POST" }).then((x) => x.json()).catch(() => ({}));
+  const flow = $("codex-flow");
+  flow.hidden = r.revoked !== false;
+  if (r.revoked === false) flow.textContent = "Signed out here. OpenAI did not confirm the sign-out, so you can also disconnect Poseidon in ChatGPT Settings.";
   refreshCodexStatus();
 };
 
@@ -1382,6 +1347,9 @@ async function refreshConnUI() {
   state.providerType = (s.provider && s.provider.type) || "";
   state.keyedUrls = s.keyed_urls || [];
   state.codexLinked = !!s.codex_linked;
+  // ChatGPT card stays hidden unless Poseidon was started with POSEIDON_CHATGPT=1 (preview)
+  state.chatgptPreview = !!s.chatgpt_preview;
+  const gptCard = document.querySelector('.conn-card[data-conn="chatgpt"]'); if (gptCard) gptCard.hidden = !state.chatgptPreview;
   const active = _activeConn(s);
   // keep Advanced fields consistent with the live provider (codex has no base_url,
   // so Save's `if (base_url && model)` guard correctly skips re-setting it).
@@ -1390,10 +1358,10 @@ async function refreshConnUI() {
   if ($("cfg-context-window")) { $("cfg-context-window").value = s.provider?.context_window || ""; }
   // status line
   const txt = active === "none" ? "Not connected yet — pick one below."
-    : active === "chatgpt" ? "ChatGPT sign-in is paused while it moves to OpenAI's new sign-in. Pick another connection below."
+    : active === "chatgpt" && !(state.chatgptPreview && state.codexLinked) ? "ChatGPT sign-in is paused while it moves to OpenAI's new sign-in. Pick another connection below."
     : `Connected — using ${CONN_LABEL[active]}.`;
   const ac = document.getElementById("ac-text"); if (ac) ac.textContent = txt;
-  const dot = document.querySelector(".ac-dot"); if (dot) dot.style.background = active === "none" ? "#c33" : active === "chatgpt" ? "#d97706" : "#16a34a";
+  const dot = document.querySelector(".ac-dot"); if (dot) dot.style.background = active === "none" ? "#c33" : active === "chatgpt" && !(state.chatgptPreview && state.codexLinked) ? "#d97706" : "#16a34a";
   // cards: active highlight + badges
   document.querySelectorAll(".conn-card").forEach(card => {
     const conn = card.dataset.conn;
@@ -1418,8 +1386,9 @@ async function chooseConn(conn) {
   document.getElementById("codex-actions").hidden = true;
   document.getElementById("conn-msg").hidden = true;
   if (conn === "chatgpt") {
-    if (state.codexLinked) { await fetch("/api/codex/use", {method:"POST",headers:{"Content-Type":"application/json"},body:"{}"}); await refreshConnUI(); refreshCodexStatus(); }
-    else { const ca = document.getElementById("codex-actions"); ca.hidden = false; document.getElementById("codex-logout").hidden = true; ca.scrollIntoView({block:"center"}); }
+    const ca = document.getElementById("codex-actions"); ca.hidden = false; ca.scrollIntoView({block:"center"});
+    refreshCodexStatus();
+    if (state.codexLinked) await codexLinked($("codex-flow"));
     return;
   }
   if (conn === "ollama") {

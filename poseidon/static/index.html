@@ -130,10 +130,10 @@
 
     <!-- the one real choice: how Poseidon connects -->
     <div class="conn-cards">
-      <!-- hidden until sign-in moves to OpenAI's token-sharing route (docs/CODEX-OAUTH-PLAN.md) -->
+      <!-- shown only when Poseidon runs with POSEIDON_CHATGPT=1 (preview, docs/CODEX-OAUTH-PLAN.md) -->
       <button class="conn-card" data-conn="chatgpt" type="button" hidden>
-        <div class="cc-top"><span class="cc-title">ChatGPT subscription</span><span class="cc-badge" id="cc-badge-chatgpt"></span></div>
-        <div class="cc-sub">Use your ChatGPT Plus or Pro login. No API key.</div>
+        <div class="cc-top"><span class="cc-title">ChatGPT plan (preview)</span><span class="cc-badge" id="cc-badge-chatgpt"></span></div>
+        <div class="cc-sub">Sign in with ChatGPT and use your plan. No API key.</div>
       </button>
       <button class="conn-card" data-conn="bonito" type="button">
         <div class="cc-top"><span class="cc-title">Bonito Gateway</span><span class="cc-badge" id="cc-badge-bonito"></span></div>
@@ -162,10 +162,9 @@
       <div id="key-hint" class="muted"></div>
     </div>
 
-    <!-- ChatGPT sign-in flow (device/browser) appears here -->
+    <!-- ChatGPT sign-in flow appears here -->
     <div class="codex-actions" id="codex-actions" hidden>
-      <button class="ghost mini" id="codex-signin" type="button">Sign in with ChatGPT</button>
-      <button class="ghost mini" id="codex-import" type="button" title="Reuse an existing codex login">Import Codex CLI</button>
+      <button class="ghost mini" id="codex-signin" type="button">Continue with ChatGPT</button>
       <button class="ghost mini" id="codex-logout" type="button" hidden>Sign out</button>
       <span id="codex-status" class="badge" hidden></span>
     </div>
