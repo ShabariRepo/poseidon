@@ -89,13 +89,13 @@ Any OpenAI-compatible endpoint:
 - **OpenAI**, **Groq**, or any custom endpoint.
 - **[Bonito](https://getbonito.com):** one key for every provider, with failover
   and team-level cost tracking.
-- **Your ChatGPT subscription** *(experimental)*. "Sign in with ChatGPT" in
-  Settings opens the normal ChatGPT sign-in in your browser (the same OAuth
-  flow `codex login` uses), no API key and no account settings needed. On a
-  remote/headless box use the device-code fallback instead, which is an
-  OpenAI beta that must be enabled first (ChatGPT → Settings → Security →
-  "Device code login"; workspace accounts: your admin turns it on). New and
-  lightly tested; if it misbehaves, any of the endpoints above work.
+- **Your ChatGPT plan** *(preview, hidden by default)*. Poseidon now uses
+  OpenAI's sign-in for open-source apps: Sign in with ChatGPT in your browser,
+  then pick one of your account's models. It is an OpenAI preview and not yet
+  tried with a real account, so the card only shows when you start Poseidon
+  with `POSEIDON_CHATGPT=1`. Running Poseidon on a remote machine? Sign in on
+  your own computer, then copy `~/.poseidon/chatgpt_auth.json` to the same
+  path on the machine over SSH. The machine keeps its own host id.
 
 Each preset carries the model's real context window, so long sessions
 auto-summarize before the model's limit instead of erroring. The meter in

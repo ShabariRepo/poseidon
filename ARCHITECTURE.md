@@ -84,5 +84,6 @@ orchestrator.py  agent loop, meta-tools, compaction, progress, checkpoints
 scheduler.py     cron source → scheduled runs
 memory.py        project-scoped markdown memory
 server.py        FastAPI routes + SSE
+desktop.py       the double-click app: server thread + browser + menu-bar/tray icon (installers only)
 static/          vanilla JS UI (panes, pipeline SVG renderer, drawer, overlays)
 ```

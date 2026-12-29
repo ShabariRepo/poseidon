@@ -1,3 +1,48 @@
+# Poseidon — session save (2026-12-28)
+
+Branch `fix/pre-tester-batch` (one PR), from the Poseidon change list (P1 to P5):
+- P1 security + current models (the Dec 25 patch, 57 tests then).
+- P2 ChatGPT sign-in moved to OpenAI's route for open-source apps
+  (`poseidon/codex.py`, `tests/test_codex_siwc.py`, docs/CODEX-OAUTH-PLAN.md):
+  dynamic registration, verified RS256 ID token, plan scope check, refresh,
+  model list from /v1/models, /v1/responses only done on response.completed,
+  usage-limit messages, sign-out revokes. Import Codex CLI and device code
+  removed. Card still HIDDEN unless `POSEIDON_CHATGPT=1`: unproven with a real
+  account. Live check: OpenAI's authorize endpoint accepted Poseidon's
+  first-sign-in request (302 to log-in; a bogus client gets 400).
+- P3 install.ps1 on PowerShell 5.1, with a `windows-install` CI job.
+- P4 release.yml: macos-15-intel (macos-13 never got a runner), Linux build,
+  builds run on PRs that touch it, PyPI + release tag-only.
+- P5 Ollama checked before "Connected" (`connection_check.py`).
+
+Left: merge (needs his approval), try one message each on real OpenAI and Groq
+keys, a real ChatGPT sign-in with `POSEIDON_CHATGPT=1` (then unhide the card),
+then tag the next version (a tag publishes to PyPI at once and can't be
+replaced). P8 signing not started (needs his Apple Developer and Windows
+signing accounts).
+
+P6 double-click installers (same PR, later 12-28):
+- `poseidon/desktop.py`: the app's entry. Starts the server on a thread,
+  opens the browser, menu-bar (Mac) / tray (Windows) icon with Open, Open
+  folder, Quit. Folder is `~/Poseidon` (`POSEIDON_WORKDIR` overrides). A second
+  launch finds the running copy (any Poseidon answering on 4747-4756) and only
+  opens the browser; on the Mac the Dock reopen does the same and Dock Quit
+  stops the server. Errors go to a dialog, the log to `~/.poseidon/logs/app.log`.
+  `--self-test` for CI.
+- `packaging/poseidon-app.spec` (windowed PyInstaller build, `Poseidon.app`
+  on Mac), `packaging/make_dmg.sh`, `packaging/windows/poseidon.iss` (Inno
+  Setup, per-user, Start menu entry, uninstaller), `make_ico.py`,
+  `requirements-app.txt` (pystray, not a package dependency).
+- release.yml `build-installers`: arm64 + Intel .dmg, Windows Setup .exe;
+  self-test, .dmg contents check, silent install + Start menu check +
+  installed self-test + uninstall on Windows. Signing steps written and
+  skipped until the secrets exist. Workflow artifacts only, not on the
+  release, until signed.
+- Proven on this Mac (unsigned local build): self-test, open, second open
+  reuses the copy, menu-bar icon shows, Quit stops the server, .dmg mounts with
+  the app and the Applications link. Not yet opened on a clean Mac or a real
+  Windows machine.
+
 # Poseidon — session save (2026-07-22)
 
 Remote: github.com/ShabariRepo/poseidon (PUBLIC). Editable install runs via

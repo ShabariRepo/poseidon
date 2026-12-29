@@ -4,8 +4,10 @@ Host headers (DNS-rebinding guard).
 """
 import asyncio
 import json
+import os
 from pathlib import Path
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -61,15 +63,22 @@ def create_app(workdir: Path, allow_remote: bool = False) -> FastAPI:
 
     @app.middleware("http")
     async def access_guard(request: Request, call_next):
-        host = (request.headers.get("host") or "").split(":")[0]
-        if host in ALLOWED_HOSTS:
-            return await call_next(request)
         if allow_remote:
+            # Team mode: every request needs a member token. The Host header is
+            # client-supplied and proxies make every peer look local, so neither
+            # may stand in for one. Static assets are public package files that
+            # <script>/<link>/<img> tags load without a token. Use the raw ASGI
+            # path: request.url is built from the Host header.
+            if request.scope["path"].startswith("/static/"):
+                return await call_next(request)
             token = (request.headers.get("x-poseidon-token")
                      or request.query_params.get("token") or "")
             if store.valid_token(token):
                 return await call_next(request)
             return JSONResponse({"detail": "member token required"}, status_code=401)
+        host = (request.headers.get("host") or "").split(":")[0]
+        if host in ALLOWED_HOSTS:
+            return await call_next(request)
         return JSONResponse({"detail": "forbidden"}, status_code=403)
 
     @app.get("/")
@@ -122,7 +131,15 @@ def create_app(workdir: Path, allow_remote: bool = False) -> FastAPI:
             "total_saved": store.total_saved(),
             "keyed_urls": [u for u, k in (cfg.get("provider_keys") or {}).items() if k],
             "codex_linked": _codex_linked(),
+            "chatgpt_preview": os.environ.get("POSEIDON_CHATGPT") == "1",
         }
+
+    @app.post("/api/connection/check-ollama")
+    async def check_ollama_connection(body: dict):
+        from .connection_check import check_ollama
+        pr = PRESETS["ollama"]
+        return await check_ollama((body.get("base_url") or pr["base_url"]).strip(),
+                                  (body.get("model") or pr["model"]).strip())
 
     @app.post("/api/config")
     async def set_provider(body: dict):
@@ -182,64 +199,60 @@ def create_app(workdir: Path, allow_remote: bool = False) -> FastAPI:
         save_config(cfg)
         return {"ok": True, "count": len(chain)}
 
-    # ---------- Codex (ChatGPT-subscription) sign-in ----------
+    # ---------- ChatGPT plan sign-in (OpenAI's route for open-source apps) ----------
+    # The card is hidden unless POSEIDON_CHATGPT=1 until a real account has
+    # proven the route (it is an OpenAI preview).
     @app.get("/api/codex/status")
     async def codex_status():
         from . import codex
         return codex.status()
 
-    @app.post("/api/codex/start")
-    async def codex_start():
-        from . import codex
-        try:
-            return await codex.device_start()
-        except Exception as e:
-            raise HTTPException(502, f"couldn't start ChatGPT login: {e}")
-
-    # Browser OAuth (PKCE + loopback callback) — the primary sign-in. Needs no
-    # ChatGPT account setting, unlike the device flow (an off-by-default beta).
     @app.post("/api/codex/browser-start")
     async def codex_browser_start():
         from . import codex
         try:
-            return await codex.browser_start()
-        except Exception as e:
+            return await codex.begin_signin()
+        except codex.ChatGPTError as e:
             raise HTTPException(502, str(e))
 
     @app.get("/api/codex/browser-status")
     async def codex_browser_status():
         from . import codex
-        return codex.browser_status()
+        return codex.signin_status()
 
-    @app.post("/api/codex/poll")
-    async def codex_poll(body: dict):
+    @app.get("/api/codex/models")
+    async def codex_models():
         from . import codex
         try:
-            return await codex.device_poll(body.get("device_auth_id", ""), body.get("user_code", ""))
-        except Exception as e:
-            raise HTTPException(502, str(e))
-
-    @app.post("/api/codex/import")
-    async def codex_import():
-        from . import codex
-        return {"ok": codex.import_codex_cli()}
+            return {"models": await codex.list_models()}
+        except codex.ChatGPTError as e:
+            raise HTTPException(400, str(e))
+        except httpx.HTTPError:
+            raise HTTPException(502, "Could not reach OpenAI to list your models.")
 
     @app.post("/api/codex/use")
     async def codex_use(body: dict):
         from . import codex
         if not codex.is_linked():
-            raise HTTPException(400, "sign in with ChatGPT first")
+            raise HTTPException(400, "Sign in with ChatGPT first.")
+        model = (body.get("model") or "").strip()
+        if not model:
+            try:
+                models = await codex.list_models()
+            except (codex.ChatGPTError, httpx.HTTPError) as e:
+                raise HTTPException(400, str(e) or "Could not list your ChatGPT models.")
+            if not models:
+                raise HTTPException(400, "Your ChatGPT account lists no models Poseidon can use.")
+            model = models[0]["slug"]
         cfg = load_config()
-        cfg["provider"] = {"type": "codex", "model": (body.get("model") or "gpt-5.5").strip(),
-                           "base_url": "", "api_key": ""}
+        cfg["provider"] = {"type": "codex", "model": model, "base_url": "", "api_key": ""}
         save_config(cfg)
-        return {"ok": True}
+        return {"ok": True, "model": model}
 
     @app.post("/api/codex/logout")
     async def codex_logout():
         from . import codex
-        codex.logout()
-        return {"ok": True}
+        return await codex.logout()
 
     @app.post("/api/settings/engine")
     async def set_engine(body: dict):

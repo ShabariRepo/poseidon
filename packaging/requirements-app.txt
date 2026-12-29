@@ -1,0 +1,6 @@
+# Extra packages for the double-click app only (tray icon). Not runtime
+# dependencies of poseidon-ai. Pillow is also what lets PyInstaller turn the
+# PNG logo into .icns/.ico.
+pystray==0.19.5
+pillow>=10
+pyinstaller>=6.10

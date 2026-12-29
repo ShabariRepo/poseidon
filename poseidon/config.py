@@ -19,14 +19,14 @@ PRESETS = {
         "label": "OpenAI",
         "base_url": "https://api.openai.com/v1",
         "api_key": "",
-        "model": "gpt-4o-mini",
-        "context_window": 128000,
+        "model": "gpt-6-luna",
+        "context_window": 272000,  # takes more, but prompts above this cost double
     },
     "groq": {
         "label": "Groq",
         "base_url": "https://api.groq.com/openai/v1",
         "api_key": "",
-        "model": "llama-3.3-70b-versatile",
+        "model": "openai/gpt-oss-120b",
         "context_window": 131072,
     },
     "bonito": {
